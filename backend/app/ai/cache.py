@@ -29,7 +29,7 @@ _CACHE_KEY_PREFIX = "codesage:ai"
 
 def build_cache_key(
     *, repository_id: uuid.UUID, normalized_query: str, top_k: Optional[int], sources: Optional[list[str]],
-    corpus_version: str, llm_settings: LLMSettings,
+    corpus_version: str, llm_settings: LLMSettings, conversation_component: Optional[str] = None,
 ) -> str:
     """Build the Redis key for one AI answer, covering every input that affects correctness.
 
@@ -46,6 +46,20 @@ def build_cache_key(
             same way it already invalidates the retrieval cache).
         llm_settings: The active LLM settings — provider and model are
             part of the key so switching either never serves a stale answer.
+        conversation_component: ADR-036. ``None`` for the overwhelming
+            majority of requests (first-turn or standalone questions) —
+            the key is then byte-identical to pre-ADR-036 behavior, so
+            those answers keep sharing cache entries across
+            conversations exactly as before (correct: a standalone
+            question's answer never depends on which conversation asked
+            it). Set by the caller (``ai_service.py``) only when this
+            question is a resolved follow-up, to
+            ``f"{conversation_id}:{history_fingerprint}"`` — this both
+            prevents one conversation's cached follow-up answer from
+            ever being served to a different conversation, and prevents
+            the SAME conversation's identical ambiguous fragment asked
+            at two different points (different history) from
+            incorrectly sharing one cache entry.
 
     Returns:
         A stable cache key.
@@ -54,6 +68,7 @@ def build_cache_key(
         [
             str(repository_id), normalized_query.lower(), str(top_k), ",".join(sorted(sources or [])),
             corpus_version, llm_settings.llm_provider, _model_for(llm_settings), PROMPT_VERSION,
+            conversation_component or "",
         ]
     )
     digest = hashlib.sha256(digest_input.encode("utf-8")).hexdigest()

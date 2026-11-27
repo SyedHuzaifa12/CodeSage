@@ -5,7 +5,7 @@ other ``ai/engine/*.py`` stage is a plain async function with no
 orchestration-framework dependency — if the orchestration layer ever
 changed, only this file would need to.
 
-    intent -> retrieval -> evidence_selection -> context_construction
+    history -> intent -> retrieval -> evidence_selection -> context_construction
         -> reasoning -> verification -[bounded retry]-> retrieval
         -> ... -> formatting
 
@@ -23,6 +23,7 @@ from langgraph.graph import END, START, StateGraph
 
 from app.ai.engine.context import build_context, select_evidence
 from app.ai.engine.formatter import format_response
+from app.ai.engine.history import looks_like_followup, resolve_followup_query
 from app.ai.engine.intent import classify_intent
 from app.ai.engine.reasoning import generate_answer
 from app.ai.engine.retrieval import retrieve_evidence
@@ -45,9 +46,45 @@ def _record(state: AIGraphState, stage: str, started: float) -> dict[str, int]:
     return latencies
 
 
-async def _intent_node(state: AIGraphState) -> dict:
+def _effective_query(state: AIGraphState) -> str:
+    """The query every stage from intent classification onward must use.
+
+    Returns the history-resolved standalone question when
+    ``_history_node`` produced one, otherwise the raw user query —
+    identical to pre-ADR-036 behavior whenever no rewrite ran.
+    """
+    return state.get("resolved_query") or state["query"]
+
+
+async def _history_node(state: AIGraphState) -> dict:
+    """ADR-036: resolve a referent-dependent follow-up into a standalone question.
+
+    Runs before intent classification — everything downstream only
+    ever sees ``_effective_query(state)``. A no-op (zero added latency
+    beyond one cheap, dependency-free heuristic check) for the
+    overwhelming majority of requests: first-turn questions, and any
+    question that doesn't look like a short, referent-dependent
+    follow-up (see ``looks_like_followup``) never touch conversation
+    history or the LLM rewrite call at all — this is what keeps an
+    unrelated topic-change question from ever being contaminated by
+    irrelevant prior turns.
+    """
     started = time.perf_counter()
     analysis = analyze_query(state["query"])
+    history_turns = state.get("history_turns") or []
+    resolved_query = None
+    if history_turns and looks_like_followup(analysis):
+        resolved_query = await resolve_followup_query(
+            llm_settings=state["settings"].llm, query=state["query"], turns=history_turns,
+        )
+        if resolved_query:
+            logger.info("AI history resolution: %r -> %r", state["query"], resolved_query)
+    return {"resolved_query": resolved_query, "stage_latency_ms": _record(state, "history", started)}
+
+
+async def _intent_node(state: AIGraphState) -> dict:
+    started = time.perf_counter()
+    analysis = analyze_query(_effective_query(state))
     intent = classify_intent(analysis.normalized)
     logger.info("AI intent classified: %s (matched=%s)", intent.intent.value, intent.matched_rules)
     return {"intent": intent, "stage_latency_ms": _record(state, "intent", started)}
@@ -58,7 +95,7 @@ async def _retrieval_node(state: AIGraphState) -> dict:
     retry_count = state.get("retry_count", 0)
     result = await retrieve_evidence(
         session=state["session"], settings=state["settings"], repository_id=state["repository_id"],
-        query=state["query"], intent=state["intent"].intent, top_k_override=state.get("top_k_override"),
+        query=_effective_query(state), intent=state["intent"].intent, top_k_override=state.get("top_k_override"),
         sources_override=state.get("sources_override"), broaden=retry_count > 0,
     )
     return {"retrieval_result": result, "stage_latency_ms": _record(state, "retrieval", started)}
@@ -98,7 +135,7 @@ async def _reasoning_node(state: AIGraphState) -> dict:
 
     completion = await generate_answer(
         llm_settings=state["settings"].llm, intent=state["intent"].intent,
-        context_text=state["context_text"], query=state["query"], is_retry=state.get("retry_count", 0) > 0,
+        context_text=state["context_text"], query=_effective_query(state), is_retry=state.get("retry_count", 0) > 0,
     )
     llm_answer = {
         "text": completion.text, "provider": completion.provider, "model": completion.model,
@@ -139,6 +176,7 @@ async def _formatting_node(state: AIGraphState) -> dict:
         repository_id=state["repository_id"], query=state["query"], intent=state["intent"].intent,
         llm_answer=state.get("llm_answer", {}), evidence=state.get("selected_evidence", []), verification=verification,
         retry_count=state.get("retry_count", 0), cache_hit=False, stage_latency_ms=state.get("stage_latency_ms", {}),
+        conversation_id=state.get("conversation_id"), resolved_query=state.get("resolved_query"),
         retrieval_candidates=(
             state["retrieval_result"].stats.candidates_semantic
             + state["retrieval_result"].stats.candidates_lexical
@@ -157,6 +195,7 @@ _compiled_graph = None
 def _build_graph():
     """Build and compile the LangGraph state machine. Called once, lazily, on first use."""
     graph = StateGraph(AIGraphState)
+    graph.add_node("history", _history_node)
     graph.add_node("intent", _intent_node)
     graph.add_node("retrieval", _retrieval_node)
     graph.add_node("evidence_selection", _evidence_selection_node)
@@ -166,7 +205,8 @@ def _build_graph():
     graph.add_node("retry", _increment_retry_node)
     graph.add_node("formatting", _formatting_node)
 
-    graph.add_edge(START, "intent")
+    graph.add_edge(START, "history")
+    graph.add_edge("history", "intent")
     graph.add_edge("intent", "retrieval")
     graph.add_edge("retrieval", "evidence_selection")
     graph.add_edge("evidence_selection", "context_construction")

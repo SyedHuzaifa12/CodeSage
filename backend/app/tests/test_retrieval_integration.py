@@ -179,7 +179,7 @@ class TestChunkContentFullTextSearch:
         async with session_factory() as session:
             from app.retrieval.repository import search_chunk_content_by_query
 
-            rows = await search_chunk_content_by_query(session, repository_id, "expired auth token", limit=10)
+            rows = await search_chunk_content_by_query(session, repository_id, ["expired", "auth", "token"], limit=10)
         assert len(rows) == 1
         assert rows[0][1] == "app/auth.py"
 
@@ -189,7 +189,7 @@ class TestChunkContentFullTextSearch:
         async with session_factory() as session:
             from app.retrieval.repository import search_chunk_content_by_query
 
-            rows = await search_chunk_content_by_query(session, repository_id, "invalid or expired", limit=10)
+            rows = await search_chunk_content_by_query(session, repository_id, ["invalid", "expired"], limit=10)
         assert len(rows) == 1
 
     async def test_api_route_path(self, seeded_repository) -> None:
@@ -204,7 +204,7 @@ class TestChunkContentFullTextSearch:
         async with session_factory() as session:
             from app.retrieval.repository import search_chunk_content_by_query
 
-            rows = await search_chunk_content_by_query(session, repository_id, "/api/v1/auth/login", limit=10)
+            rows = await search_chunk_content_by_query(session, repository_id, ["/api/v1/auth/login"], limit=10)
         assert len(rows) == 1
 
     async def test_env_var_name(self, seeded_repository) -> None:
@@ -213,7 +213,7 @@ class TestChunkContentFullTextSearch:
         async with session_factory() as session:
             from app.retrieval.repository import search_chunk_content_by_query
 
-            rows = await search_chunk_content_by_query(session, repository_id, "DATABASE_URL", limit=10)
+            rows = await search_chunk_content_by_query(session, repository_id, ["DATABASE_URL"], limit=10)
         assert len(rows) == 1
 
     async def test_import_statement(self, seeded_repository) -> None:
@@ -222,7 +222,7 @@ class TestChunkContentFullTextSearch:
         async with session_factory() as session:
             from app.retrieval.repository import search_chunk_content_by_query
 
-            rows = await search_chunk_content_by_query(session, repository_id, "import os", limit=10)
+            rows = await search_chunk_content_by_query(session, repository_id, ["import", "os"], limit=10)
         assert len(rows) == 1
 
     async def test_comment_text(self, seeded_repository) -> None:
@@ -231,7 +231,9 @@ class TestChunkContentFullTextSearch:
         async with session_factory() as session:
             from app.retrieval.repository import search_chunk_content_by_query
 
-            rows = await search_chunk_content_by_query(session, repository_id, "look up the session token", limit=10)
+            rows = await search_chunk_content_by_query(
+                session, repository_id, ["look", "session", "token"], limit=10
+            )
         assert len(rows) == 1
 
     async def test_no_match_returns_empty(self, seeded_repository) -> None:
@@ -240,8 +242,39 @@ class TestChunkContentFullTextSearch:
         async with session_factory() as session:
             from app.retrieval.repository import search_chunk_content_by_query
 
-            rows = await search_chunk_content_by_query(session, repository_id, "completely unrelated xyz phrase", limit=10)
+            rows = await search_chunk_content_by_query(
+                session, repository_id, ["completely", "unrelated", "xyz", "phrase"], limit=10
+            )
         assert rows == []
+
+    async def test_empty_token_list_returns_empty_without_querying(self, seeded_repository) -> None:
+        repository_id, _ = seeded_repository
+        session_factory = get_session_factory()
+        async with session_factory() as session:
+            from app.retrieval.repository import search_chunk_content_by_query
+
+            rows = await search_chunk_content_by_query(session, repository_id, [], limit=10)
+        assert rows == []
+
+    async def test_or_semantics_matches_on_partial_token_overlap(self, seeded_repository) -> None:
+        """ADR-034: a query need not contain every one of its words in the chunk to match.
+
+        Mixes one real content word ("token") with several words that do
+        not appear anywhere in the fixture chunk — under the pre-ADR-034
+        AND-of-everything behavior this would have matched zero rows.
+        """
+        repository_id, _ = seeded_repository
+        session_factory = get_session_factory()
+        async with session_factory() as session:
+            from app.retrieval.repository import search_chunk_content_by_query
+
+            rows = await search_chunk_content_by_query(
+                session, repository_id,
+                ["what", "token", "does", "this", "service", "actually", "store", "somewhere"],
+                limit=10,
+            )
+        assert len(rows) == 1
+        assert rows[0][1] == "app/auth.py"
 
     async def test_chunk_with_no_content_never_matches(self, seeded_repository) -> None:
         """A chunk whose ``content`` hasn't been backfilled (``NULL``) must never match."""
@@ -266,7 +299,7 @@ class TestChunkContentFullTextSearch:
 
             from app.retrieval.repository import search_chunk_content_by_query
 
-            rows = await search_chunk_content_by_query(session, repository_id, "PaymentRepository", limit=10)
+            rows = await search_chunk_content_by_query(session, repository_id, ["PaymentRepository"], limit=10)
         assert rows == []
 
     async def test_repository_isolation_content_never_leaks_across_repositories(self, seeded_repository) -> None:
@@ -298,8 +331,8 @@ class TestChunkContentFullTextSearch:
             from app.retrieval.repository import search_chunk_content_by_query
 
             async with session_factory() as session:
-                rows_a = await search_chunk_content_by_query(session, repository_a_id, "invalid or expired", limit=10)
-                rows_b = await search_chunk_content_by_query(session, repository_b.id, "invalid or expired", limit=10)
+                rows_a = await search_chunk_content_by_query(session, repository_a_id, ["invalid", "expired"], limit=10)
+                rows_b = await search_chunk_content_by_query(session, repository_b.id, ["invalid", "expired"], limit=10)
             assert len(rows_a) == 1 and rows_a[0][1] == "app/auth.py"
             assert len(rows_b) == 1 and rows_b[0][1] == "app/other.py"
             assert rows_a[0][0].id != rows_b[0][0].id

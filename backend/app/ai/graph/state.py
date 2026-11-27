@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai.schemas.intent import IntentAnalysis
 from app.ai.schemas.verification import VerificationResult
 from app.core.config import Settings
+from app.models.conversation import Conversation
 from app.models.repository import Repository
 from app.retrieval.schemas import EvidenceResult, RetrievalQueryData
 
@@ -62,6 +63,11 @@ class AIGraphState(TypedDict, total=False):
     sources_override: Optional[list[str]]
     session: AsyncSession
     settings: Settings
+
+    # --- multi-turn conversation memory (ADR-036) ---
+    conversation_id: Optional[uuid.UUID]  # groups this turn with others in the same conversation
+    history_turns: list[Conversation]  # bounded, already-loaded prior turns (oldest first); [] if none
+    resolved_query: Optional[str]  # standalone rewrite of `query`, set by `_history_node`; None if no rewrite ran
 
     # --- populated stage by stage ---
     intent: IntentAnalysis

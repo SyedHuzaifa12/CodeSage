@@ -37,6 +37,36 @@ class TestAnalyzeQuery:
         assert analysis.raw == "  Where is X?  "
 
 
+class TestContentTokens:
+    """ADR-034: a separate, less-restrictive token list for chunk-content full-text search."""
+
+    def test_content_tokens_keep_every_non_stopword(self) -> None:
+        analysis = analyze_query(
+            "What exact error message does the signup route throw when a user tries to "
+            "register with an email that's already in use?"
+        )
+        for expected in ["exact", "error", "message", "signup", "route", "throw", "user", "tries", "register", "email", "already", "use"]:
+            assert expected in analysis.content_tokens, f"{expected!r} missing from {analysis.content_tokens}"
+        for stopword in ["what", "does", "the", "when", "a", "to", "with", "an", "that"]:
+            assert stopword not in [t.lower() for t in analysis.content_tokens]
+
+    def test_content_tokens_cap_respected(self) -> None:
+        query = " ".join(f"word{i}" for i in range(30))
+        analysis = analyze_query(query, max_content_tokens=5)
+        assert len(analysis.content_tokens) == 5
+
+    def test_all_stopword_query_has_no_content_tokens(self) -> None:
+        analysis = analyze_query("Where is the code implemented for this?")
+        assert analysis.content_tokens == []
+
+    def test_content_tokens_independent_of_identifier_token_cap(self) -> None:
+        """A long question's content words must not be truncated to identifier_tokens' small cap."""
+        query = "getUserById authenticate validate register login logout refreshToken revokeToken"
+        analysis = analyze_query(query, max_tokens=6, max_content_tokens=12)
+        assert len(analysis.identifier_tokens) == 6
+        assert len(analysis.content_tokens) == 8
+
+
 class TestCacheKey:
     def test_same_inputs_produce_same_key(self) -> None:
         kwargs = dict(

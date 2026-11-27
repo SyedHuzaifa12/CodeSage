@@ -100,9 +100,9 @@ async def search_files_by_token(
 
 
 async def search_chunk_content_by_query(
-    session: AsyncSession, repository_id: uuid.UUID, query_text: str, limit: int
+    session: AsyncSession, repository_id: uuid.UUID, tokens: list[str], limit: int
 ) -> list[tuple[KnowledgeChunk, str, float]]:
-    """Full-text match a query against persisted chunk source text (ADR-032).
+    """Full-text match a query against persisted chunk source text (ADR-032, amended by ADR-034).
 
     Closes the documented gap in ``search_symbols_by_token``/
     ``search_files_by_token`` (ADR-017/ADR-003): those only ever see
@@ -115,12 +115,37 @@ async def search_chunk_content_by_query(
     configuration deliberately does no English stemming/stopwording,
     which would otherwise mangle identifiers).
 
+    ADR-034: ``tokens`` are OR-combined (one ``plainto_tsquery`` per
+    token, joined with tsquery's ``||`` operator), not ANDed as one
+    ``plainto_tsquery`` over the whole raw question. The original
+    ADR-032 implementation passed the entire natural-language question
+    to a single ``plainto_tsquery``, which ANDs every lexeme — for a
+    ~20-word question this requires all ~20 words to be literally
+    present in one chunk, which is close to impossible for real
+    questions ("What exact error message does the signup route throw
+    when a user tries to register with an email that's already in
+    use?" — live-confirmed via direct SQL trace in
+    ``docs/ASKAI_ACCURACY_EVALUATION.md`` to return **zero rows** even
+    though the exact answer chunk is indexed). OR-combining the
+    *already stopword-filtered* content tokens (see
+    ``QueryAnalysis.content_tokens``) means a chunk only has to contain
+    *some* of the meaningful words to match at all, and
+    ``ts_rank``'s own term-frequency/coverage weighting (not proximity —
+    this is ``ts_rank``, not ``ts_rank_cd``) naturally still ranks a
+    chunk that matches *more* of the query's tokens higher than one that
+    matches only one — so an exact multi-word literal (an error message,
+    a route, a rare identifier) that shares all its words with the query
+    still surfaces at the top, it just no longer requires a literal
+    all-stopwords-included substring match to be found at all.
+
     Args:
         session: The active database session.
         repository_id: The owning repository's UUID (isolation boundary).
-        query_text: The free-text query (typically the whole normalized
-            query, not a single token — ``plainto_tsquery`` handles
-            multi-word phrases itself).
+        tokens: Pre-tokenized, stopword-filtered query words (see
+            ``app.retrieval.utils.QueryAnalysis.content_tokens``) — never
+            the raw query string; the caller is responsible for
+            tokenization/stopword-filtering so this layer stays a pure
+            data-access query.
         limit: Maximum rows to return.
 
     Returns:
@@ -128,9 +153,17 @@ async def search_chunk_content_by_query(
         ``ts_rank`` descending. A chunk with no persisted ``content``
         (not yet backfilled, or excluded by the content-size cap) never
         matches — ``content_tsv`` is generated from ``coalesce(content, '')``,
-        which produces an empty, unmatchable tsvector for it.
+        which produces an empty, unmatchable tsvector for it. Returns an
+        empty list if ``tokens`` is empty (nothing to search for).
     """
-    ts_query = func.plainto_tsquery("simple", query_text)
+    if not tokens:
+        return []
+
+    per_token_queries = [func.plainto_tsquery("simple", token) for token in tokens]
+    ts_query = per_token_queries[0]
+    for query in per_token_queries[1:]:
+        ts_query = ts_query.op("||")(query)
+
     content_tsv = literal_column("content_tsv")
     # Normalization flag 32 rescales as rank/(rank+1), bounding the score to
     # [0, 1) — comparable in scale to pg_trgm's 0..1 similarity() used by the

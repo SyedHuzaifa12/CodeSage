@@ -30,14 +30,63 @@ _IMPLEMENTATION_EXTRA_PER_FILE = 2
 
 _PER_ITEM_CHAR_CAP = 2_500  # a single oversized chunk must never consume the whole context budget
 
+# ADR-035. A candidate spanning fewer lines than this is treated as
+# likely-boilerplate (an import line, a decorator, a bare declaration
+# like ``const router = express.Router();``) for the purpose of the
+# per-file diversity cap below — never for exclusion outright, and
+# never overriding a file's single best-ranked match (see
+# ``select_evidence``). Line span, not character count, is used because
+# it's already present on every ``EvidenceResult`` at selection time;
+# reading the real source text this early would mean every candidate
+# pays the on-disk read cost ``build_context`` already pays later only
+# for the ones actually selected.
+_MIN_INFORMATIVE_LINES = 3
+
+
+def _line_span(item: EvidenceResult) -> int:
+    """How many lines a candidate covers — a free, already-available informativeness proxy.
+
+    Args:
+        item: One retrieval result.
+
+    Returns:
+        The inclusive line count, or a value at the "informative"
+        threshold if the candidate carries no line range at all (e.g. a
+        whole-repository structural/summary item) — such an item is
+        never penalized for lacking a range it was never going to have.
+    """
+    if item.start_line is None or item.end_line is None:
+        return _MIN_INFORMATIVE_LINES
+    return item.end_line - item.start_line + 1
+
 
 def select_evidence(results: list[EvidenceResult], intent: QueryIntent, cfg: AISettings) -> list[EvidenceResult]:
     """Pick the smallest sufficient set of high-quality evidence from already-ranked results.
 
     Retrieval has already ranked and deduplicated ``results`` — this
-    only applies two further, LLM-context-specific constraints:
-    a per-file diversity cap (so a handful of chunks from one file
-    don't crowd out cross-file synthesis) and a hard item-count ceiling.
+    applies two further, LLM-context-specific constraints: a per-file
+    diversity cap (so a handful of chunks from one file don't crowd out
+    cross-file synthesis) and a hard item-count ceiling.
+
+    ADR-035 (amends the original hard same-rank-order cap). Live
+    evaluation (``docs/ASKAI_ACCURACY_EVALUATION.md`` Q02/Q06) found the
+    original cap — "keep the first N candidates for this file, in
+    fused-rank order" — reproducibly dropped the one genuinely
+    informative chunk from a file in favor of near-empty, boilerplate
+    chunks (a bare one-line declaration, an import line) that happened
+    to score marginally higher on raw fused score. The fix keeps the
+    same protection the cap exists for (no single file can ever exceed
+    ``max_per_file`` items, so cross-file diversity is unchanged) but
+    changes *which* of a file's candidates fill those slots: the file's
+    single best-ranked candidate is always kept (the "most relevant
+    chunk from this file" guarantee is never weakened), but the
+    remaining slots prefer candidates above a minimal line-span floor
+    (see ``_line_span``) over near-empty ones, falling back to strict
+    rank order only when there aren't enough substantive candidates to
+    fill the remaining slots. This never changes *how many* chunks a
+    file contributes, never reorders candidates across files, and never
+    looks beyond what retrieval already ranked (no new retrieval call,
+    no added latency).
 
     Args:
         results: Retrieval's ranked, deduplicated results (best first).
@@ -45,23 +94,48 @@ def select_evidence(results: list[EvidenceResult], intent: QueryIntent, cfg: AIS
         cfg: AI Engine settings (evidence budget).
 
     Returns:
-        The selected subset, in the same (already-ranked) order.
+        The selected subset, in the same (already-ranked) relative order.
     """
     max_per_file = cfg.max_evidence_per_file
     if intent == QueryIntent.IMPLEMENTATION:
         max_per_file += _IMPLEMENTATION_EXTRA_PER_FILE
 
-    selected: list[EvidenceResult] = []
-    per_file_count: dict[str, int] = {}
-    for item in results:
-        if per_file_count.get(item.file_path, 0) >= max_per_file:
-            continue
-        selected.append(item)
-        per_file_count[item.file_path] = per_file_count.get(item.file_path, 0) + 1
-        if len(selected) >= cfg.max_evidence_items:
-            break
+    by_file: dict[str, list[int]] = {}
+    for idx, item in enumerate(results):
+        by_file.setdefault(item.file_path, []).append(idx)
 
-    logger.debug("Evidence selection: %d of %d candidates kept (max_items=%d, max_per_file=%d)", len(selected), len(results), cfg.max_evidence_items, max_per_file)
+    keep: set[int] = set()
+    for file_path, indices in by_file.items():
+        if len(indices) <= max_per_file:
+            keep.update(indices)
+            continue
+
+        # The file's top-ranked candidate is always kept, unconditionally —
+        # selection never demotes the single most relevant match for a file.
+        chosen = [indices[0]]
+        rest = indices[1:]
+        informative = [i for i in rest if _line_span(results[i]) >= _MIN_INFORMATIVE_LINES]
+        boilerplate = [i for i in rest if _line_span(results[i]) < _MIN_INFORMATIVE_LINES]
+
+        remaining_slots = max_per_file - 1
+        chosen.extend(informative[:remaining_slots])
+        if len(chosen) < max_per_file:
+            chosen.extend(boilerplate[: max_per_file - len(chosen)])
+        keep.update(chosen)
+
+        if len(informative) > remaining_slots or (boilerplate and len(chosen) < len(indices)):
+            logger.debug(
+                "Evidence selection: file '%s' has %d candidates (%d informative, %d boilerplate); "
+                "kept %d by informativeness-aware per-file cap (max_per_file=%d)",
+                file_path, len(indices), len(informative), len(boilerplate), len(chosen), max_per_file,
+            )
+
+    selected = [item for idx, item in enumerate(results) if idx in keep][: cfg.max_evidence_items]
+
+    logger.debug(
+        "Evidence selection: %d of %d candidates kept (max_items=%d, max_per_file=%d)",
+        len(selected), len(results), cfg.max_evidence_items, max_per_file,
+    )
     return selected
 
 

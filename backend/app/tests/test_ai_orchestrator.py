@@ -41,11 +41,15 @@ def make_evidence(file_path: str, symbol_name: str, score: float = 0.9) -> Evide
     )
 
 
-def make_initial_state(repository: Repository, query: str = "how is auth implemented") -> dict:
+def make_initial_state(
+    repository: Repository, query: str = "how is auth implemented", *, history_turns: list | None = None,
+    conversation_id=None,
+) -> dict:
     return {
         "request_id": "test-request", "repository_id": REPO, "repository": repository, "query": query,
         "top_k_override": None, "sources_override": None, "session": None, "settings": Settings(),
         "retry_count": 0, "force_insufficient": False, "stage_latency_ms": {},
+        "conversation_id": conversation_id, "history_turns": history_turns or [], "resolved_query": None,
     }
 
 
@@ -164,3 +168,106 @@ class TestVerificationRetryLoop:
         assert response.metadata.retry_count == cfg.ai.max_verification_retries
         assert response.verification.status == VerificationStatus.CONTRADICTED.value
         assert "totally_fabricated_file.py" not in response.answer  # the downgraded answer never repeats the fabrication
+
+
+class TestConversationHistoryResolution:
+    """ADR-036: the history node's effect on the rest of the pipeline."""
+
+    async def test_followup_with_no_history_runs_unmodified(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """No history (e.g. a brand-new conversation id) means no rewrite, even for a referent-looking query."""
+        (tmp_path / "auth.py").write_text("def authenticate_user():\n    return True\n")
+        repository = Repository(id=REPO, name="r", local_path=str(tmp_path), status="ready")
+        evidence = [make_evidence("auth.py", "authenticate_user")]
+        seen_queries: list[str] = []
+
+        async def fake_retrieve_evidence(**kwargs):
+            seen_queries.append(kwargs["query"])
+            return make_retrieval_result(evidence)
+
+        async def fake_generate_answer(**kwargs):
+            return LLMCompletion(text="Authentication is handled by authenticate_user() in auth.py.", provider="fake", model="fake-model")
+
+        monkeypatch.setattr(orchestrator, "retrieve_evidence", fake_retrieve_evidence)
+        monkeypatch.setattr(orchestrator, "generate_answer", fake_generate_answer)
+
+        state = make_initial_state(repository, query="What about the other one?", history_turns=[], conversation_id=uuid.uuid4())
+        final_state = await run_pipeline(state)
+
+        assert seen_queries == ["What about the other one?"]  # unresolved, used verbatim
+        assert final_state["final_response"].resolved_query is None
+
+    async def test_followup_with_history_is_resolved_before_retrieval(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The resolved standalone question — never the raw ambiguous fragment — reaches intent/retrieval/reasoning."""
+        (tmp_path / "agent.py").write_text("def academic_websearch_agent():\n    return True\n")
+        repository = Repository(id=REPO, name="r", local_path=str(tmp_path), status="ready")
+        evidence = [make_evidence("agent.py", "academic_websearch_agent")]
+        seen_queries: list[str] = []
+        seen_reasoning_queries: list[str] = []
+
+        async def fake_resolve(*, llm_settings, query, turns):
+            return "What LLM model does the academic_websearch_agent use?"
+
+        async def fake_retrieve_evidence(**kwargs):
+            seen_queries.append(kwargs["query"])
+            return make_retrieval_result(evidence)
+
+        async def fake_generate_answer(**kwargs):
+            seen_reasoning_queries.append(kwargs["query"])
+            return LLMCompletion(text="It uses academic_websearch_agent() in agent.py.", provider="fake", model="fake-model")
+
+        monkeypatch.setattr(orchestrator, "resolve_followup_query", fake_resolve)
+        monkeypatch.setattr(orchestrator, "retrieve_evidence", fake_retrieve_evidence)
+        monkeypatch.setattr(orchestrator, "generate_answer", fake_generate_answer)
+
+        from app.models.conversation import Conversation
+
+        prior_turn = Conversation(
+            id=uuid.uuid4(), repository_id=REPO, question="What LLM model does the academic_newresearch agent use?",
+            answer="It uses MODEL, which the repo does not define.",
+        )
+        state = make_initial_state(
+            repository, query="What about the other one?", history_turns=[prior_turn], conversation_id=uuid.uuid4(),
+        )
+        final_state = await run_pipeline(state)
+        response = final_state["final_response"]
+
+        assert seen_queries == ["What LLM model does the academic_websearch_agent use?"]
+        assert seen_reasoning_queries == ["What LLM model does the academic_websearch_agent use?"]
+        assert response.resolved_query == "What LLM model does the academic_websearch_agent use?"
+        assert response.query == "What about the other one?"  # the raw question the user actually typed is preserved
+
+    async def test_standalone_question_never_triggers_a_rewrite_even_with_history(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A genuine topic change must never be contaminated by unrelated prior turns."""
+        (tmp_path / "db.py").write_text("def connect():\n    return True\n")
+        repository = Repository(id=REPO, name="r", local_path=str(tmp_path), status="ready")
+        evidence = [make_evidence("db.py", "connect")]
+        rewrite_called = False
+
+        async def fake_resolve(*args, **kwargs):
+            nonlocal rewrite_called
+            rewrite_called = True
+            return "should never be used"
+
+        async def fake_retrieve_evidence(**kwargs):
+            return make_retrieval_result(evidence)
+
+        async def fake_generate_answer(**kwargs):
+            return LLMCompletion(text="connect() in db.py.", provider="fake", model="fake-model")
+
+        monkeypatch.setattr(orchestrator, "resolve_followup_query", fake_resolve)
+        monkeypatch.setattr(orchestrator, "retrieve_evidence", fake_retrieve_evidence)
+        monkeypatch.setattr(orchestrator, "generate_answer", fake_generate_answer)
+
+        from app.models.conversation import Conversation
+
+        prior_turn = Conversation(id=uuid.uuid4(), repository_id=REPO, question="What about auth?", answer="auth.py handles it.")
+        state = make_initial_state(
+            repository, query="Does this project use PostgreSQL or MongoDB?",
+            history_turns=[prior_turn], conversation_id=uuid.uuid4(),
+        )
+        final_state = await run_pipeline(state)
+
+        assert rewrite_called is False
+        assert final_state["final_response"].resolved_query is None

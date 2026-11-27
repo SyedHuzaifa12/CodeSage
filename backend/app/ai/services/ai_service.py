@@ -18,10 +18,11 @@ from typing import Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.cache import build_cache_key, get_ai_corpus_version, get_cached_answer, set_cached_answer
+from app.ai.engine.history import looks_like_followup
 from app.ai.engine.orchestrator import run_pipeline
 from app.ai.exceptions import AIError, LLMProviderError, LLMTimeoutError, RepositoryNotReadyForAIError
 from app.ai.graph.state import AIGraphState
-from app.ai.memory import save_conversation_turn
+from app.ai.memory import get_recent_turns, history_fingerprint, save_conversation_turn
 from app.ai.schemas.dto import AskResponseData
 from app.core.config import Settings
 from app.db.redis import get_redis_client
@@ -49,6 +50,7 @@ class AIOrchestratorService:
     async def ask(
         self, repository_id: uuid.UUID, query: str, *, top_k: Optional[int] = None,
         sources: Optional[list[str]] = None, force_refresh: bool = False,
+        conversation_id: Optional[uuid.UUID] = None,
     ) -> AskResponseData:
         """Answer one repository question, grounded in retrieved evidence.
 
@@ -61,6 +63,12 @@ class AIOrchestratorService:
             top_k: Optional retrieval top-K override.
             sources: Optional retrieval sources override.
             force_refresh: Bypass the AI answer cache for this request.
+            conversation_id: Groups this question with prior turns in
+                the same conversation (ADR-036). ``None`` on a
+                conversation's first turn — one is generated and
+                returned so the caller can pass it on the next turn;
+                every request is otherwise answered exactly as before
+                (fully backward compatible).
 
         Returns:
             The grounded, cited, verified answer.
@@ -84,7 +92,21 @@ class AIOrchestratorService:
                 f"Repository '{repository_id}' has not finished knowledge-indexing yet — run indexing first."
             )
 
+        # ADR-036. A fresh conversation gets a new id up front (even on a
+        # cache hit) so the response always carries one back to the
+        # caller. History is only ever loaded scoped to BOTH this
+        # repository and this exact conversation id (see
+        # ``get_recent_turns``'s isolation guarantee) — a brand-new id
+        # naturally loads zero turns, identical to pre-ADR-036 behavior.
+        effective_conversation_id = conversation_id or uuid.uuid4()
         analysis = analyze_query(query)
+        history_turns: list = []
+        is_followup = bool(conversation_id) and looks_like_followup(analysis)
+        if is_followup:
+            history_turns = await get_recent_turns(
+                self._session, repository_id=repository_id, conversation_id=conversation_id,
+            )
+
         redis_client = get_redis_client() if cfg.answer_cache_enabled else None
         cache_key: Optional[str] = None
 
@@ -96,15 +118,31 @@ class AIOrchestratorService:
             # cache, so every subsequent normal call would incorrectly
             # miss forever.
             corpus_version = await get_ai_corpus_version(self._session, repository_id)
+            # Conversation context only enters the cache key when it can
+            # actually affect the answer (a follow-up with real history
+            # to resolve against) — every other request's key is
+            # byte-identical to pre-ADR-036 behavior, so the dominant
+            # case (first-turn/standalone questions) keeps sharing cache
+            # entries exactly as before. When it DOES apply, both the
+            # conversation id and a fingerprint of the specific history
+            # window are folded in: two different conversations (or the
+            # same conversation at two different points) asking the
+            # identical ambiguous fragment ("what about the other one?")
+            # must never collide.
+            conversation_cache_component = (
+                f"{effective_conversation_id}:{history_fingerprint(history_turns)}" if is_followup else None
+            )
             cache_key = build_cache_key(
                 repository_id=repository_id, normalized_query=analysis.normalized, top_k=top_k, sources=sources,
                 corpus_version=corpus_version, llm_settings=self._settings.llm,
+                conversation_component=conversation_cache_component,
             )
             if not force_refresh:
                 cached = await get_cached_answer(redis_client, cache_key)
                 if cached is not None:
                     cached.metadata.cache_hit = True
                     cached.metadata.stage_latency_ms.total_ms = int((time.perf_counter() - total_started) * 1000)
+                    cached.conversation_id = effective_conversation_id
                     logger.info("AI cache hit for repository %s (request %s)", repository_id, request_id)
                     return cached
 
@@ -112,6 +150,7 @@ class AIOrchestratorService:
             "request_id": request_id, "repository_id": repository_id, "repository": repository, "query": query,
             "top_k_override": top_k, "sources_override": sources, "session": self._session, "settings": self._settings,
             "retry_count": 0, "force_insufficient": False, "stage_latency_ms": {},
+            "conversation_id": effective_conversation_id, "history_turns": history_turns, "resolved_query": None,
         }
 
         try:
@@ -139,6 +178,7 @@ class AIOrchestratorService:
                 self._session, repository_id=repository_id, question=query, answer=response.answer,
                 intent=response.metadata.intent, verification_status=response.verification.status,
                 total_latency_ms=response.metadata.stage_latency_ms.total_ms,
+                conversation_id=effective_conversation_id, resolved_question=response.resolved_query,
             )
         except Exception:  # noqa: BLE001 -- persisting history must never fail an already-produced answer
             logger.warning("Failed to persist conversation turn for repository %s (non-fatal)", repository_id, exc_info=True)

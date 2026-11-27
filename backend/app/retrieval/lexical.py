@@ -88,19 +88,21 @@ async def get_lexical_candidates(
                 )
             )
 
-    # ADR-032: one full-text query over the *whole* normalized query text
-    # (not per-token like the symbol/file searches above) — ``plainto_tsquery``
-    # already handles multi-word phrases itself, and a literal string/error
-    # message is exactly the case where searching the full phrase, not one
-    # token in isolation, is what makes the match precise. Gated on the same
-    # "has at least one usable identifier token" condition as the name-only
-    # searches above (not just "query is non-blank") — the ``simple`` text-
-    # search configuration does no stopword filtering, so an all-stopword
-    # query ("where is the implementation") would otherwise still run a
-    # full-corpus search for common words like "the"/"is", which is exactly
-    # the noise ``QueryAnalysis``'s stopword list exists to filter out.
-    if analysis.identifier_tokens:
-        chunk_rows = await search_chunk_content_by_query(session, repository_id, analysis.normalized, limit)
+    # ADR-032/ADR-034: one full-text query over the query's content words,
+    # OR-combined (see ``search_chunk_content_by_query``'s docstring for
+    # why this is OR, not one ``plainto_tsquery`` AND-ing the whole raw
+    # question). Gated on "has at least one usable content token" (not
+    # just "query is non-blank") — the ``simple`` text-search
+    # configuration does no stopword filtering, so an all-stopword query
+    # ("where is the implementation") would otherwise still run a
+    # full-corpus search for common words like "the"/"is", which is
+    # exactly the noise ``QueryAnalysis``'s stopword list exists to
+    # filter out. Uses ``content_tokens`` (not ``identifier_tokens``):
+    # the latter is deliberately capped small for the symbol/file-name
+    # fan-out above and would silently drop most of a long natural-
+    # language question's meaningful words.
+    if analysis.content_tokens:
+        chunk_rows = await search_chunk_content_by_query(session, repository_id, analysis.content_tokens, limit)
         for chunk, file_path, score in chunk_rows:
             candidates.append(
                 Candidate(

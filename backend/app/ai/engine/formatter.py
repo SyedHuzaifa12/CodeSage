@@ -9,6 +9,7 @@ while still surfacing whatever citations *did* verify.
 from __future__ import annotations
 
 import uuid
+from typing import Optional
 
 from app.ai.graph.state import EvidenceWithText, LLMAnswer
 from app.ai.schemas.dto import AskMetadata, AskResponseData, Citation, StageLatency, VerificationInfo
@@ -27,6 +28,7 @@ def format_response(
     *, repository_id: uuid.UUID, query: str, intent: QueryIntent, llm_answer: LLMAnswer,
     evidence: list[EvidenceWithText], verification: VerificationResult, retry_count: int, cache_hit: bool,
     stage_latency_ms: dict[str, int], retrieval_candidates: int,
+    conversation_id: Optional[uuid.UUID] = None, resolved_query: Optional[str] = None,
 ) -> AskResponseData:
     """Shape the final pipeline state into the stable API response contract.
 
@@ -72,6 +74,8 @@ def format_response(
         relevant_files=relevant_files,
         relevant_symbols=relevant_symbols,
         verification=VerificationInfo(status=verification.status.value, reasons=verification.reasons),
+        conversation_id=conversation_id,
+        resolved_query=resolved_query,
         metadata=AskMetadata(
             intent=intent.value,
             provider=llm_answer.get("provider", "") if llm_answer else "",
@@ -79,6 +83,7 @@ def format_response(
             cache_hit=cache_hit,
             retry_count=retry_count,
             stage_latency_ms=StageLatency(
+                history_ms=stage_latency_ms.get("history", 0),
                 intent_ms=stage_latency_ms.get("intent", 0),
                 retrieval_ms=stage_latency_ms.get("retrieval", 0),
                 evidence_selection_ms=stage_latency_ms.get("evidence_selection", 0),

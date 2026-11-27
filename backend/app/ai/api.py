@@ -51,5 +51,6 @@ async def ask_repository(
         top_k=options.top_k if options else None,
         sources=options.sources if options else None,
         force_refresh=options.force_refresh if options else False,
+        conversation_id=payload.conversation_id,
     )
     return SuccessResponse(message="Answer generated.", data=data)
