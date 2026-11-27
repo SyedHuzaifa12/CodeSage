@@ -45,6 +45,7 @@ from app.models.repository_intelligence import RepositoryIntelligence
 from app.models.symbol import Symbol
 from app.repository import repository as repository_db
 from app.repository.exceptions import RepositoryNotFoundError
+from app.repository.utils import resolve_repository_file_path
 
 logger = logging.getLogger("codesage.ingestion.intelligence_service")
 
@@ -494,8 +495,15 @@ class RepositoryIntelligenceService:
             parser = self._parser_manager.get_parser_for_extension(extension)
             if parser is None:
                 continue
+            absolute_path = resolve_repository_file_path(repository.local_path, file_row.path)
+            if absolute_path is None:
+                logger.warning(
+                    "Skipping call-graph extraction for '%s': path does not resolve inside the repository clone",
+                    file_row.path,
+                )
+                continue
             try:
-                source_bytes = (Path(repository.local_path) / file_row.path).read_bytes()
+                source_bytes = absolute_path.read_bytes()
             except OSError as exc:
                 logger.warning("Skipping call-graph extraction for '%s': %s", file_row.path, exc)
                 continue

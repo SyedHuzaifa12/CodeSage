@@ -35,9 +35,11 @@ from app.repository.utils import (
     build_local_path,
     clone_repository,
     fetch_remote_size_kb,
+    local_clone_root,
     measure_tree,
     parse_github_url,
     remove_local_clone,
+    to_storage_string,
 )
 
 logger = logging.getLogger("codesage.repository.service")
@@ -96,7 +98,10 @@ class RepositoryService:
 
         storage_root = Path(self._settings.app.repository_storage_path)
         local_path = build_local_path(storage_root, repository.id)
-        repository.local_path = str(local_path)
+        # ADR-031: always store POSIX-separator form, regardless of the OS
+        # running this process, so the path resolves correctly no matter
+        # which OS later serves this repository (e.g. a container).
+        repository.local_path = to_storage_string(local_path)
         repository.status = "cloning"
         await repository_db.save(self._session, repository)
         logger.info("Repository %s transitioning to CLONING at %s", repository.id, local_path)
@@ -130,7 +135,10 @@ class RepositoryService:
             RepositoryCloneError: If cloning fails (also recorded on the row).
             RepositoryTooLargeError: If the clone exceeds ``max_files``/``max_bytes``.
         """
-        local_path = Path(repository.local_path)
+        # ADR-031: normalize in case this row's ``local_path`` predates the
+        # fix (e.g. stored with Windows separators by a process that once
+        # ran bare-metal on Windows).
+        local_path = local_clone_root(repository.local_path)
         # A retried job may find a half-finished clone from the attempt that died.
         remove_local_clone(local_path)
 
@@ -297,6 +305,6 @@ class RepositoryService:
         logger.info("Repository %s transitioning to DELETED", repository.id)
 
         await delete_points_by_repository(get_qdrant_client(), repository_id)
-        remove_local_clone(Path(repository.local_path))
+        remove_local_clone(local_clone_root(repository.local_path))
         await repository_db.delete(self._session, repository)
         logger.info("Repository %s deleted", repository_id)

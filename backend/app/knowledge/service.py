@@ -46,6 +46,7 @@ from app.knowledge.exceptions import EMBEDDING_ABORT_ERRORS
 from app.models.knowledge_chunk import KnowledgeChunk
 from app.models.knowledge_index_state import KnowledgeIndexState
 from app.repository import repository as repository_db
+from app.repository.utils import resolve_repository_file_path
 
 logger = logging.getLogger("codesage.knowledge.service")
 
@@ -266,8 +267,15 @@ class KnowledgeService:
         chunking_ms_total = 0
 
         for file_row in batch:
+            absolute_path = resolve_repository_file_path(repository.local_path, file_row.path)
+            if absolute_path is None:
+                files_failed += 1
+                logger.warning(
+                    "Skipping knowledge indexing for '%s': path does not resolve inside the repository clone",
+                    file_row.path,
+                )
+                continue
             try:
-                absolute_path = Path(repository.local_path) / file_row.path
                 source_bytes = absolute_path.read_bytes()
             except (OSError, UnicodeDecodeError) as exc:
                 files_failed += 1
