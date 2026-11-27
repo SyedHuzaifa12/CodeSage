@@ -298,6 +298,11 @@ class LLMSettings(BaseSettings):
     llm_provider: Literal["groq", "ollama"] = "groq"
     groq_api_key: Optional[SecretStr] = None
     groq_model: str = "openai/gpt-oss-120b"
+    # Google Gemini, used only as a fallback when the primary provider fails (rate limit, outage, timeout). Setting the
+    # key is what turns the fallback on; there is no separate switch.
+    google_api_key: Optional[SecretStr] = None
+    google_model: str = "gemini-2.5-flash"
+    google_thinking_budget: Optional[int] = 0  # None = do not send; 0 turns off Gemini 2.5 thinking so answers are not starved
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "llama3.1"
 
@@ -488,7 +493,17 @@ class AISettings(BaseSettings):
     # Evidence Selection / Context Construction bounds (§4/§5) — "the
     # smallest sufficient set of evidence", never "as much as possible".
     max_evidence_items: int = 8
-    max_evidence_per_file: int = 2
+    # ADR-037: raised 2 -> 3. Live-confirmed (docs/ASKAI_ACCURACY_IMPROVEMENTS.md §6.1
+    # / ADR-037) that a per-file cap of 2 drops the answer-bearing chunk for files with
+    # no top-level symbols (uniform fallback-chunked windows, e.g. cors's lib/index.js),
+    # because ADR-035's line-span-informativeness heuristic cannot distinguish between
+    # equally-sized candidates. A systematic cap=2-vs-3 comparison across all 56
+    # benchmark questions found 28 cases where the 3rd slot changes selection and, of
+    # those, 11 cases where it also bumps a candidate out of the global
+    # ``max_evidence_items`` top-8; manual inspection of every bumped-out candidate in
+    # this run found each one to be boilerplate/off-topic (never the chunk a question's
+    # ground truth depended on), i.e. no observed regression.
+    max_evidence_per_file: int = 3
     max_context_chars: int = 12_000
 
     # Verification retry loop (§8/§19) — must have a strict ceiling.
