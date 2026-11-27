@@ -12,10 +12,11 @@ from __future__ import annotations
 import uuid
 from typing import Optional
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import case, func, literal_column, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.file import File
+from app.models.knowledge_chunk import KnowledgeChunk
 from app.models.relationship import Relationship
 from app.models.symbol import Symbol
 
@@ -96,6 +97,61 @@ async def search_files_by_token(
     )
     result = await session.execute(stmt)
     return [(row[0], float(row[1])) for row in result.all()]
+
+
+async def search_chunk_content_by_query(
+    session: AsyncSession, repository_id: uuid.UUID, query_text: str, limit: int
+) -> list[tuple[KnowledgeChunk, str, float]]:
+    """Full-text match a query against persisted chunk source text (ADR-032).
+
+    Closes the documented gap in ``search_symbols_by_token``/
+    ``search_files_by_token`` (ADR-017/ADR-003): those only ever see
+    symbol/file *names*, never a chunk's actual body, so a literal
+    string, an error message, an API route, an env var name, or an
+    identifier used only inside a function (never in its own
+    symbol/file name) was invisible to lexical search entirely. Uses the
+    generated ``content_tsv`` column + GIN index added by migration
+    ``c3f8a2d1e5b9`` (``to_tsvector('simple', content)`` — the ``simple``
+    configuration deliberately does no English stemming/stopwording,
+    which would otherwise mangle identifiers).
+
+    Args:
+        session: The active database session.
+        repository_id: The owning repository's UUID (isolation boundary).
+        query_text: The free-text query (typically the whole normalized
+            query, not a single token — ``plainto_tsquery`` handles
+            multi-word phrases itself).
+        limit: Maximum rows to return.
+
+    Returns:
+        ``(chunk, file_path, score)`` tuples, ordered by
+        ``ts_rank`` descending. A chunk with no persisted ``content``
+        (not yet backfilled, or excluded by the content-size cap) never
+        matches — ``content_tsv`` is generated from ``coalesce(content, '')``,
+        which produces an empty, unmatchable tsvector for it.
+    """
+    ts_query = func.plainto_tsquery("simple", query_text)
+    content_tsv = literal_column("content_tsv")
+    # Normalization flag 32 rescales as rank/(rank+1), bounding the score to
+    # [0, 1) — comparable in scale to pg_trgm's 0..1 similarity() used by the
+    # other lexical queries above, since both feed the same
+    # ``source_scores["lexical"]`` slot in fusion (``fuse_and_rank`` applies
+    # one shared ``weight_lexical`` to whichever lexical query matched).
+    rank = func.ts_rank(content_tsv, ts_query, 32)
+
+    stmt = (
+        select(KnowledgeChunk, File.path, rank.label("score"))
+        .join(File, File.id == KnowledgeChunk.file_id)
+        .where(
+            KnowledgeChunk.repository_id == repository_id,
+            KnowledgeChunk.content.is_not(None),
+            content_tsv.op("@@")(ts_query),
+        )
+        .order_by(rank.desc())
+        .limit(limit)
+    )
+    result = await session.execute(stmt)
+    return [(row[0], row[1], float(row[2])) for row in result.all()]
 
 
 async def get_symbols_by_qualified_names(

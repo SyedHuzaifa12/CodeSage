@@ -69,6 +69,18 @@ logger = logging.getLogger("codesage.knowledge.service")
 # embedding model's memory budget specifically.
 _MAX_FILE_SIZE_FOR_EMBEDDING_BYTES = 512_000
 
+# ADR-032: cap on how much of a chunk's own text is persisted into
+# ``KnowledgeChunk.content`` for lexical full-text search. Chunking
+# (``chunking.py::MAX_CHUNK_CHARS`` = 3,500) already keeps the overwhelming
+# majority of chunks well under this, so the cap is deliberately set a good
+# margin above that rather than exactly at it — it only ever bites a
+# pathological chunk chunking itself failed to bound, not a normal one.
+# Truncating (rather than storing ``NULL``) keeps the already-chunked
+# window's leading text lexically searchable, mirroring the precedent in
+# ``retrieval/reranking.py::read_candidate_text``, which truncates the same
+# way rather than dropping a chunk's text entirely.
+_MAX_CHUNK_CONTENT_CHARS = 10_000
+
 
 def _is_excluded_from_knowledge_indexing(path: str) -> bool:
     """Whether a file is a known generated/vendor artifact, never embedded.
@@ -382,6 +394,7 @@ class KnowledgeService:
                         start_line=draft.start_line, end_line=draft.end_line, char_count=len(draft.text),
                         language=file_row.language, content_hash=draft.content_hash,
                         file_content_hash=item.file_hash, embedding_model_version=embedding_version,
+                        content=draft.text[:_MAX_CHUNK_CONTENT_CHARS],
                     )
                 )
                 points.append(
