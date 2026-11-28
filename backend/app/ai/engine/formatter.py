@@ -8,6 +8,7 @@ while still surfacing whatever citations *did* verify.
 """
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Optional
 
@@ -22,6 +23,30 @@ _CONTRADICTED_MESSAGE = (
     "information that doesn't match the retrieved repository evidence. Please try rephrasing the question "
     "or asking about a more specific file, symbol, or module."
 )
+
+_BLANK_RUN_RE = re.compile(r"\n{3,}")
+_TRAILING_WS_RE = re.compile(r"[ \t]+\n")
+
+
+def _clean_markdown_artifacts(text: str) -> str:
+    """Presentation-only whitespace cleanup of the raw LLM answer text (ASKAI_RESPONSE_UX_AUDIT §7, rec. 5).
+
+    Strictly cosmetic: never touches citations/evidence, never removes or
+    rewords any content. Two artifacts are common regardless of prompt
+    compliance:
+      * Markdown "hard break" trailing whitespace (one or more spaces/tabs
+        before a newline) — meaningless here since the client does not
+        render true two-space hard breaks, so it just leaves invisible
+        clutter in the raw string.
+      * Runs of 3+ blank lines, which some providers emit between
+        sections — collapsed to a single blank line (still preserves
+        paragraph breaks).
+    """
+    if not text:
+        return text
+    cleaned = _TRAILING_WS_RE.sub("\n", text)
+    cleaned = _BLANK_RUN_RE.sub("\n\n", cleaned)
+    return cleaned.strip()
 
 
 def format_response(
@@ -53,6 +78,8 @@ def format_response(
         answer_text = _CONTRADICTED_MESSAGE
     elif verification.status == VerificationStatus.INSUFFICIENT_EVIDENCE and not answer_text:
         answer_text = _NO_EVIDENCE_MESSAGE
+    else:
+        answer_text = _clean_markdown_artifacts(answer_text)
 
     citations = [
         Citation(

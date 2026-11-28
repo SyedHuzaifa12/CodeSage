@@ -735,6 +735,60 @@ p {
 .cs-prose-muted {
   color: var(--cs-text-secondary);
 }
+.cs-prose .cs-code {
+  margin-top: 0.85em;
+  border: 1px solid var(--cs-border-subtle);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--cs-surface-2);
+}
+.cs-prose p + .cs-code,
+.cs-prose .cs-code + p {
+  margin-top: 0.85em;
+}
+.cs-code-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--cs-border-subtle);
+  background: var(--cs-surface-3);
+}
+.cs-code-lang {
+  font-family: var(--font-mono), monospace;
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  text-transform: lowercase;
+  color: var(--cs-text-tertiary);
+}
+.cs-code-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 5px;
+  padding: 2px 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--cs-text-tertiary);
+  transition: color 120ms, background 120ms;
+}
+.cs-code-copy:hover {
+  color: var(--cs-text-primary);
+  background: oklch(var(--cs-ov) 0 0 / 0.06);
+}
+.cs-prose .cs-code pre {
+  margin: 0;
+  padding: 10px 14px;
+  overflow-x: auto;
+}
+.cs-prose .cs-code code {
+  font-family: var(--font-mono), monospace;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--cs-text-primary);
+  white-space: pre;
+}
 
 /* ---------- graph (React Flow) ---------- */
 .cs-graph-canvas {

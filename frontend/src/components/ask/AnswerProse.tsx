@@ -1,9 +1,36 @@
 "use client";
 
-import { Fragment, useMemo } from "react";
+import { Check, Copy } from "lucide-react";
+import { Fragment, useMemo, useRef, useState } from "react";
 import { parseAnswer, type Inline } from "@/lib/answerFormat";
 import type { Citation } from "@/lib/types/ai";
 import { cn } from "@/lib/utils";
+
+/**
+ * Copy affordance scoped to a single fenced code block (ASKAI_RESPONSE_UX_AUDIT §7, rec. 1) — separate from
+ * AskTurnView's whole-answer copy button so a reader can grab just the snippet they care about.
+ */
+function CodeCopyButton({ code }: { code: string }) {
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout>>();
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopied(true);
+      clearTimeout(timer.current);
+      timer.current = setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // Clipboard API unavailable (older browser, http) — silently no-op; the whole-answer copy button
+      // in AskTurnView already has a document.execCommand fallback for that case.
+    }
+  };
+  return (
+    <button type="button" className="cs-code-copy" onClick={copy} aria-label={copied ? "Copied" : "Copy code"}>
+      {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+      {copied ? "Copied" : "Copy"}
+    </button>
+  );
+}
 
 /**
  * Renders an Ask answer with every cited file path / `symbol()` that
@@ -57,7 +84,17 @@ export function AnswerProse({
   return (
     <div className={cn("cs-prose", muted && "cs-prose-muted")}>
       {blocks.map((b, i) =>
-        b.kind === "p" ? (
+        b.kind === "code" ? (
+          <div key={i} className="cs-code">
+            <div className="cs-code-bar">
+              <span className="cs-code-lang">{b.lang || "code"}</span>
+              <CodeCopyButton code={b.code} />
+            </div>
+            <pre>
+              <code>{b.code}</code>
+            </pre>
+          </div>
+        ) : b.kind === "p" ? (
           <p key={i}>{renderInline(b.inlines)}</p>
         ) : b.kind === "ul" ? (
           <ul key={i}>{b.items.map((it, j) => <li key={j}>{renderInline(it)}</li>)}</ul>

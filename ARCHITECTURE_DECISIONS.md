@@ -1040,3 +1040,82 @@ Raise `AISettings.max_evidence_per_file` from 2 to 3 (`backend/app/core/config.p
 - (–) Not live-LLM-reconfirmed end-to-end this session (Groq daily quota exhaustion) — the fix is verified at the retrieval/selection level, which is the level ADR-035/ADR-037 both operate at, but a full answer-quality confirmation for this specific change is still open; flagged honestly, not papered over, in the production-readiness section of `docs/ASKAI_ACCURACY_IMPROVEMENTS.md`.
 - (–) A blanket `+1` to every file's cap is a blunter instrument than a smarter per-case heuristic would be; it modestly increases average context size for any question with ≥3 real candidates in one file, bounded as always by `max_evidence_items`/`max_context_chars`, so no latency or correctness cliff was observed, but it is still true that this is a width increase, not a precision improvement to the informativeness heuristic itself.
 
+## ADR-038 — Response Formatting Conventions: Fenced Code Blocks, Natural Inline Citations, No Bespoke Headers (Prompt v2)
+
+**Status:** Accepted.
+
+**Context**
+`docs/ASKAI_RESPONSE_UX_AUDIT.md` audited end-to-end response *presentation* (explicitly separate from the
+ADR-031..ADR-037 retrieval/evidence/verification work, which this task does not touch) using real answers
+already recorded in `backend/eval/results.json` for the 56-question benchmark. It found three real,
+evidence-backed defects, none of them a retrieval or grounding problem:
+
+1. **Fenced code blocks render as unreadable text.** 37% of completed benchmark answers (12/32) contain a
+   ` ```lang ``` ` block (the model correctly follows the `IMPLEMENTATION`/`DEBUGGING` intent instructions to
+   quote real code). The frontend has no Markdown library and no fenced-code grammar at all
+   (`frontend/src/lib/answerFormat.ts` is a hand-rolled parser understanding only paragraphs/lists/bold/single-
+   backtick spans) — a multi-line fenced block gets glued into one paragraph with its newlines and indentation
+   destroyed and stray backtick characters left visible (traced by hand against the real regex, Q10b quoted
+   verbatim in the audit §2).
+2. **No consistent citation syntax.** The grounding prompt (rule 3, unchanged by this ADR) requires citing the
+   real file path/symbol/line range but never specifies *how* to mark a citation in prose. The model invented at
+   least five different ad hoc forms across real answers — `(Evidence 1)`, `【Evidence 2】`,
+   `【Evidence 2†lines 1-40】`, `【Evidence 3†L1-L9】`, and inline `file:symbol, lines X‑Y` wrapped in lenticular
+   brackets — none of which the frontend understands or can link (its real citation linking only matches a bare
+   file path or `symbol()` token against the evidence list by content, exactly as the existing, correct, already-
+   working examples like Q26 do naturally).
+3. **No consistent fact/inference structure.** At least six different bespoke bold-header scaffolds were
+   observed for structurally similar questions (`**Direct facts**`/`**Inference**`, `**Fact**`/`**Inference**`/
+   `**Answer**`, `**Definition**`/`**What it does**`, etc.), with other, equally valid answers using no headers at
+   all — inconsistent, and in the worst case (Q20) restates the same one-sentence conclusion three times.
+
+**Decision**
+1. **Backend prompt (`backend/app/ai/prompts/templates.py`, `_GROUNDING_RULES`):** add two new rules (7, 8) and
+   tighten rule 6, establishing a formal response-style convention: quote multi-line code only in a fenced
+   ` ```lang ``` ` block, never spanning inline backticks across lines; cite evidence by naming the real file
+   path/symbol in prose (never a bespoke "(Evidence N)"-style footnote marker); distinguish fact from inference
+   with a brief inline qualifier, not a reinvented section-header scaffold per answer; lead with the direct
+   answer and never restate the same conclusion under multiple headers. Rules 1-5 (no inventing evidence, cite
+   exactly, distinguish fact/inference as a *requirement*, insufficient-evidence honesty, evidence-as-data
+   prompt-injection defense) are unchanged, verbatim. `PROMPT_VERSION` bumped `v1` → `v2` (folds into the AI
+   answer cache key per the existing convention documented at the top of `templates.py`, so no stale pre-v2
+   answer is ever served under the new prompt's cache key).
+2. **Backend formatter (`backend/app/ai/engine/formatter.py`):** add `_clean_markdown_artifacts`, a presentation-
+   only whitespace cleanup (strips Markdown hard-break trailing spaces, collapses 3+ blank lines) applied only to
+   `answer_text` for non-downgraded responses — never to the `evidence`/`Citation` list, never invoked for the
+   two fixed `CONTRADICTED`/no-evidence messages.
+3. **Frontend (`frontend/src/lib/answerFormat.ts`, `frontend/src/components/ask/AnswerProse.tsx`,
+   `frontend/src/app/globals.css`):** extend the existing hand-rolled parser (not replaced) with a fenced-code-
+   block grammar — a new `Block` variant carrying the raw code and an optional language tag — rendered as a
+   `<pre><code>` panel with a language label and a per-block copy button, styled with the existing `.cs-prose`/
+   OKLCH-token/Inter+JetBrains-Mono system (no new color, font, or spacing scale). `plainText()` (used for the
+   whole-answer copy button and the progressive-reveal typing state) is updated to strip fence markers while
+   preserving code content and newlines, instead of mis-pairing stray backticks.
+
+**Rationale — why extend the hand-rolled parser instead of adopting a Markdown/syntax-highlighting library**
+The existing parser's one real job — citation linking — is a security/trust-sensitive, repo-specific behavior
+(`matchPath`/`matchSymbol` deliberately mirror the backend's own verification extraction, per the file's own
+docstring) that a generic Markdown-to-React library would not replicate without substantial custom renderer
+overrides anyway; a real `react-markdown` + syntax-highlighter adoption would be a larger, less-tested surface
+change for a gap (code-block structure + a copy button) that a ~40-line, fully-tested addition to the existing
+parser already closes completely for the real failure mode observed (plain, unhighlighted monospace code,
+correctly delimited, is what was actually missing — token-level syntax coloring was not identified as a real gap
+in any of the 32 real answers inspected, since the missing piece was structure, not color). This keeps the
+"don't introduce a new component framework/library unless the audit specifically justifies it" constraint: the
+audit's own evidence supports fixing the structural gap, not replacing the renderer wholesale.
+
+**Consequences / Trade-offs**
+- (+) Fixes a confirmed-common (37% of real answers), severe rendering defect with no change to retrieval,
+  evidence selection, or verification — citations and evidence sets for a given question are bit-for-bit
+  unchanged (verified: see the "Phase 3 validation" section of the hand-off report for this task).
+- (+) Establishes one documented, enforced response-style convention instead of six ad hoc ones, directly
+  reducing the "the product's voice changes from answer to answer" problem.
+- (–) Rules 7/8 are a prompt change, not a code-level guarantee — the LLM can still occasionally violate them
+  (same inherent risk as every other prompt rule in this file, including the pre-existing grounding rules); no
+  new deterministic enforcement was added for formatting (verification.py, out of scope, remains strictly about
+  grounding correctness, not style), so a small number of answers may still use the old citation style until the
+  model's compliance with v2 is observed over more live traffic than this task's benchmark re-run covers.
+- (–) No syntax-highlighting token coloring (deliberately deferred — see Rationale); code blocks render as plain,
+  clearly-delimited monospace, which is a large improvement over the prior broken state but not full IDE-style
+  highlighting.
+
