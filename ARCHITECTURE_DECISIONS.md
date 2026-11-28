@@ -1119,3 +1119,61 @@ audit's own evidence supports fixing the structural gap, not replacing the rende
   clearly-delimited monospace, which is a large improvement over the prior broken state but not full IDE-style
   highlighting.
 
+---
+
+## ADR-039 — CI Pipeline: GitHub Actions Test Automation (Migration/Deploy Scaffolded, Disabled)
+
+**Status:** Accepted.
+
+**Context**
+`docs/CODESAGE_FINAL_PLATFORM_AUDIT.md` audited every area the four completed `docs/ASKAI_*` documents did not
+cover (infra, indexing reliability, Reports, Graph, the non-AskAI frontend, deployment, and security beyond AskAI
+isolation) and found no P0 and exactly one actionable P1: nothing in the repository runs the backend (711 tests) or
+frontend (134 tests, typecheck, build) suites automatically. `render.yaml`'s own header comment already states the
+intended design — "deploys are started by CI (Phase 8) AFTER database migrations succeed" — and `PROJECT_MEMORY.md`
+already lists Phase 8 (CI/CD) as not started. This ADR is that phase's first concrete step, scoped to what this
+session can actually verify: test automation needs no external credentials; migration-gated auto-deploy does, and
+none exist in this environment (no Render API key, no Neon direct connection string).
+
+**Decision**
+- Add `.github/workflows/ci.yml` with two always-on jobs, `backend-tests` and `frontend-checks`, triggered on every
+  push and pull request:
+  - `backend-tests` runs Postgres 16 / Redis 7 / Qdrant service containers (not docker-compose — no custom image
+    build, no secrets; `backend/app/core/config.py`'s own defaults already match the ports/credentials used), runs
+    `alembic upgrade head`, then `pytest app/tests` excluding the same four files every prior task in this
+    initiative has excluded as pre-existing/unrelated work (`test_deploy_files.py`, `test_hosting_config.py`,
+    `test_indexing_dispatch.py`, `test_ai_llm_fallback.py`). `test_ai_live_smoke.py` needs no explicit exclusion —
+    it already self-skips without a configured `GROQ_API_KEY`.
+  - `frontend-checks` runs `npm ci`, `typecheck`, `test` (vitest), and `build` against a placeholder
+    `NEXT_PUBLIC_API_BASE_URL` (CI only verifies the app compiles; it never calls a real backend).
+- A third job, `migrate-and-deploy`, is added but `if: false` — it documents, in its own comments, the exact three
+  GitHub secrets needed (`MIGRATION_DATABASE_URL`, `RENDER_DEPLOY_HOOK_API`, `RENDER_DEPLOY_HOOK_INDEXER`) and the
+  required order of operations (migrate the shared Neon database first, then trigger both Render deploy hooks),
+  ready to flip on the moment the owner provisions those secrets from the Render/Neon dashboards.
+
+**Rationale**
+- GitHub Actions was chosen over any new CI vendor because it needs no new account, no card, and no infrastructure
+  beyond what already hosts this repository — consistent with the project's "everything must be free, no card"
+  hard constraint (`PROJECT_MEMORY.md` §1) and the "no new infrastructure without a demonstrated need" convention.
+- Service containers (not a docker-compose-based CI job) were chosen because they need zero secrets and no image
+  build step, and because `Settings`' own defaults were already shaped to work against bare `localhost` services —
+  the simplest thing that could work, not a new pattern invented for CI.
+- The migrate-and-deploy job is scaffolded-but-disabled, not omitted, because leaving it out entirely would silently
+  re-hide a gap the project's own `render.yaml` comment already flags as intentional future work, and faking it
+  with placeholder values would violate this initiative's "never fabricate validation" rule. Disabling it via
+  `if: false` with the exact secret names and order documented in-line is the honest middle ground: visible,
+  reviewable, and one owner action away from working.
+- The same four test-file exclusions used throughout this initiative were reused rather than re-decided, for
+  consistency with every prior task's validation methodology, not because this task re-evaluated each one.
+
+**Consequences / Trade-offs**
+- (+) Closes the single actionable P1 this audit found: every future push/PR now runs the full backend+frontend
+  check suites, catching a regression before it reaches `master`.
+- (+) No new secrets, infrastructure, or paid tier — runs entirely on GitHub's free Actions minutes for this repo.
+- (–) Does not yet close the loop `render.yaml` itself describes (CI-gated migration before deploy) — that remains
+  blocked on Render/Neon credentials this environment does not have; documented, not faked.
+- (–) The CI Postgres/Redis/Qdrant service containers are not identical to the hosted Neon/Upstash/Qdrant Cloud
+  services (no TLS, no connection pooling quirks) — this workflow validates the application code and migrations,
+  not the hosted network/TLS configuration itself, which Phase 6's own tests (`test_hosting_config.py`, excluded
+  here as unrelated in-progress work on this branch) already cover separately.
+
