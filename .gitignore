@@ -65,6 +65,7 @@ dist/
 
 # ===== Docs =====
 docs/
+PROJECT_MEMORY.md
 
 # ===== IDE / Editor =====
 .idea/
