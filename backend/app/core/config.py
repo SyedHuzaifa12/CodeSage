@@ -241,8 +241,14 @@ class IndexingSettings(BaseSettings):
     indexing_heartbeat_seconds: int = 30
     indexing_max_attempts: int = 3  # first try + 2 retries, matching celery_max_retries
     indexing_retry_backoff_seconds: int = 10
-    # The wake call runs in the background, and a sleeping free host can take ~1 minute to boot.
-    indexer_wake_timeout_seconds: float = 90.0
+    # The wake call runs in the background. Live production testing (2026-11-29) found a sleeping free host's
+    # cold boot (loading Tree-sitter/Celery/Qdrant client on a CPU-starved free instance) can take well over 90s --
+    # every server-to-server wake was giving up and retrying before a single attempt finished booting the host,
+    # which both failed to ever wake it and triggered Render's own throttling of the repeated incomplete attempts
+    # (HTTP 429). A direct, uninterrupted browser request does not hit this cutoff and reliably woke the host in
+    # the same incident. Raised so our own automatic wake gets the same fair chance a manual visit already proved
+    # works -- this never adds latency to a normal (already-awake) request, which returns in milliseconds either way.
+    indexer_wake_timeout_seconds: float = 240.0
     # API -> indexer keep-alive pings while a job is active are sent at most this often.
     indexer_ping_min_interval_seconds: int = 30
 

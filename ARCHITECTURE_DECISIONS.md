@@ -1255,3 +1255,77 @@ itself is unchanged — kept as the disk-only primitive the new function falls b
   (`test_prefers_persisted_chunk_content_over_disk_even_when_disk_is_unavailable`) closes this specific gap going
   forward by constructing a repository whose `local_path` does not exist on disk at all.
 
+---
+
+## ADR-041 — Browser-Direct Fallback Wake for a Sleeping Hosted Indexer
+
+**Status:** Accepted.
+
+**Context**
+Live production testing (2026-11-29, indexing `expressjs/express` through the deployed site) found a repository
+stuck at "Cloning repository" for 15+ minutes. `codesage-indexer`'s own logs showed nothing for the entire window
+(last entry: a clean shutdown ~1.5 hours earlier — it had gone to sleep, per `render.yaml`'s free-tier auto-sleep
+behavior). `codesage-api`'s logs showed its periodic wake/heartbeat call (`app/indexing/notify.py::wake_indexer`,
+ADR-028) to the indexer returning **HTTP 429** on every single attempt, for the entire 15-minute window, never
+once succeeding.
+
+Reading the actual route (`app/indexing/api.py`'s `/internal/wake`/`/internal/heartbeat`) and its auth dependency
+(`require_internal_token`) confirmed neither can produce a 429 under any code path — only 403/503. The 429 was
+therefore coming from Render's platform layer, not this application, consistent with the indexer's own logs never
+showing an incoming request at all. The Render account was confirmed not over its free-tier instance-hour budget
+and the indexer's latest deploy was confirmed `Live` (not crash-looping) — ruling out the two most obvious
+alternative explanations.
+
+The deciding piece of evidence: manually opening `https://codesage-indexer.onrender.com/health/live` **directly in
+a browser** woke the host immediately, and the stuck job then proceeded normally. The only difference between that
+request and the backend's own automated one is (a) no artificial timeout cutting it off early, and (b) real browser
+traffic rather than a server-to-server call. This points to the proximate cause: `indexer_wake_timeout_seconds`
+(90s) was shorter than this specific image's actual cold-boot time on a CPU-constrained free instance (loading
+Tree-sitter grammars, Celery, the Qdrant client, etc.), so every automated wake attempt aborted mid-boot — never
+completing a successful round trip — and the repeated incomplete attempts appear to have triggered Render's own
+throttling of the host as a side effect, compounding the problem.
+
+**Decision**
+Two independent, complementary changes, neither of which depends on the other being right about the exact
+mechanism:
+
+1. **`backend/app/core/config.py`**: raise `indexer_wake_timeout_seconds` from 90s to 240s, giving the backend's
+   own automated wake call the same fair chance at a full cold boot that the manual browser visit already proved
+   succeeds with. This adds no latency to the common case (an already-awake indexer responds in milliseconds
+   regardless of the ceiling) — it only changes how long we're willing to wait during the rare cold-start window.
+2. **`frontend/src/components/domain/OnboardingNarrative.tsx`** (new `pingIndexerDirectly`, ADR-041): while the
+   onboarding screen's "Cloning repository" step has been active for 60+ seconds, fire a quiet, best-effort,
+   `no-cors` direct request to the indexer's own public origin (`NEXT_PUBLIC_INDEXER_HEALTH_URL`, a new, optional,
+   non-secret public env var — unset and inert in local development, where there is no separate indexer host to
+   wake) — repeated every 60s while still stuck. This reproduces, automatically and invisibly to the user, the
+   exact action that manually unblocked the live incident.
+
+**Rationale**
+- Fixing only the backend timeout (item 1) is the more "correct" fix in principle, but the live incident's own
+  evidence — a direct browser request succeeding where repeated server-to-server attempts over 15 minutes did not
+  — is strong enough that relying on the timeout change alone, unverified against whatever Render-side throttling
+  was actually triggered, would be speculative. The frontend fallback (item 2) is cheap, harmless when unneeded,
+  and directly backed by what's already been proven to work in production.
+- `no-cors` mode is deliberate: the browser only needs to make contact with the indexer's origin to trigger
+  Render's wake behavior; this code has no need to read or act on the response, so there is nothing to gain from a
+  CORS-enabled request (which would also require the hosted indexer to add a CORS allow-origin header it has no
+  other reason to carry).
+- No new infrastructure, uptime pinger, or paid tier — `render.yaml`'s existing "no uptime pingers" rule is about a
+  continuous, scheduled keep-alive; this is a reactive, bounded nudge that only ever fires while a user is already
+  looking at a stuck onboarding screen, not a standing cron job.
+
+**Consequences / Trade-offs**
+- (+) Directly reproduces, in-product and automatically, the exact manual action that resolved the live incident —
+  no user has to know to do this themselves, and no interviewer/demo audience should ever see a 15-minute stuck
+  spinner again.
+- (+) Zero cost, zero new infrastructure, zero added latency for the common (already-awake) case.
+- (–) `pingIndexerDirectly`'s own effect is tested at the unit level (`frontend/test/indexerWake.test.ts`); the
+  component's timing (firing at the 60s mark via `OnboardingNarrative`'s effect) is not separately covered by an
+  integration test in this change, since rendering that component requires the full react-query/router provider
+  stack — a reasonable, disclosed scope trade-off, not a silent gap.
+- (–) This does not fully explain *why* Render's platform returned 429 to the repeated server-to-server attempts
+  specifically (as opposed to, say, a 502/504 or simply queuing the request) — that remains Render-platform
+  behavior outside this codebase's visibility, not something this ADR claims to have root-caused with certainty.
+  The fix is validated by reproducing the one action that is known to work, not by a confirmed mechanism for why
+  the alternative doesn't.
+
