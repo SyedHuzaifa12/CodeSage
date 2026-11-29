@@ -170,12 +170,133 @@ class OllamaProvider:
         return LLMCompletion(text=payload.get("message", {}).get("content", ""), provider=self.provider_name, model=self.model)
 
 
+class GoogleProvider:
+    """Google Gemini provider: used only as the fallback behind the configured primary.
+
+    Called over REST with ``httpx`` (already a dependency), like Ollama, rather than adding Google's SDK for one endpoint.
+    The API key travels in a header, never in the URL, so it cannot end up in an exception message or a log line.
+    """
+
+    provider_name = "google"
+    _BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+
+    def __init__(self, settings: LLMSettings) -> None:
+        """Construct the Gemini HTTP client.
+
+        Args:
+            settings: The active LLM settings.
+
+        Raises:
+            ValueError: If no API key is configured.
+        """
+        if not settings.google_api_key:
+            raise ValueError("GOOGLE_API_KEY is not configured: set it to enable the Gemini fallback.")
+
+        self.model = settings.google_model
+        self._temperature = settings.llm_temperature
+        self._max_output_tokens = settings.llm_max_output_tokens
+        self._thinking_budget = settings.google_thinking_budget
+        self._client = httpx.AsyncClient(
+            base_url=self._BASE_URL,
+            timeout=settings.llm_timeout_seconds,
+            headers={"x-goog-api-key": settings.google_api_key.get_secret_value()},
+        )
+
+    async def complete(self, system_prompt: str, user_prompt: str) -> LLMCompletion:
+        """Run one chat completion against the Gemini API.
+
+        Args:
+            system_prompt: The grounding/role instructions.
+            user_prompt: The evidence block + user query.
+
+        Returns:
+            The model's response text plus token usage.
+
+        Raises:
+            ValueError: If Gemini answered without any text (blocked, or out of output tokens), so the caller never
+                mistakes an empty answer for a real one.
+        """
+        generation_config: dict = {"temperature": self._temperature, "maxOutputTokens": self._max_output_tokens}
+        if self._thinking_budget is not None:
+            # Gemini 2.5 spends the output-token budget on hidden "thinking" first, which can leave no room for the answer.
+            generation_config["thinkingConfig"] = {"thinkingBudget": self._thinking_budget}
+        response = await self._client.post(
+            f"/models/{self.model}:generateContent",
+            json={
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                "generationConfig": generation_config,
+            },
+        )
+        response.raise_for_status()
+        payload = response.json()
+        candidates = payload.get("candidates") or []
+        parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+        text = "".join(part.get("text", "") for part in parts if not part.get("thought"))
+        if not text.strip():
+            reason = candidates[0].get("finishReason") if candidates else "no candidates returned"
+            raise ValueError(f"Google returned no text (reason: {reason}).")
+        usage = payload.get("usageMetadata") or {}
+        return LLMCompletion(
+            text=text,
+            provider=self.provider_name,
+            model=self.model,
+            prompt_tokens=usage.get("promptTokenCount"),
+            completion_tokens=usage.get("candidatesTokenCount"),
+        )
+
+
+class FallbackProvider:
+    """Tries the primary provider once, and the fallback only if that fails.
+
+    It is itself an ``LLMProvider``, so the AI and Reports modules stay unaware of it. ``complete_with_retry`` still wraps
+    the pair: a request is only reported as failed once both providers have failed, on every attempt.
+    """
+
+    #: ``complete_with_retry`` gives each call this many times the normal timeout (primary, then fallback).
+    timeout_multiplier = 2
+
+    def __init__(self, primary: LLMProvider, fallback: LLMProvider, primary_timeout_seconds: float) -> None:
+        """Pair two providers.
+
+        Args:
+            primary: The provider tried first. Its name and model are what this provider reports as its own.
+            fallback: The provider used when the primary raises or times out.
+            primary_timeout_seconds: How long the primary gets before the fallback takes over.
+        """
+        self.provider_name = primary.provider_name
+        self.model = primary.model
+        self._primary = primary
+        self._fallback = fallback
+        self._primary_timeout = primary_timeout_seconds
+
+    async def complete(self, system_prompt: str, user_prompt: str) -> LLMCompletion:
+        """Complete with the primary, or the fallback if the primary fails.
+
+        Args:
+            system_prompt: The grounding/role instructions.
+            user_prompt: The evidence block + user query.
+
+        Returns:
+            The completion; ``provider``/``model`` on it name whichever provider actually answered.
+        """
+        try:
+            return await asyncio.wait_for(self._primary.complete(system_prompt, user_prompt), timeout=self._primary_timeout)
+        except Exception as exc:  # noqa: BLE001 -- any primary failure (rate limit, outage, timeout) hands over
+            logger.warning(
+                "LLM provider '%s' failed (%s); falling back to '%s'.",
+                self._primary.provider_name, exc or type(exc).__name__, self._fallback.provider_name,
+            )
+        return await self._fallback.complete(system_prompt, user_prompt)
+
+
 @lru_cache
 def get_llm_provider() -> LLMProvider:
     """Return the process-wide cached LLM provider.
 
     Returns:
-        A ready-to-use provider, per ``LLMSettings.llm_provider``.
+        A ready-to-use provider, per ``LLMSettings.llm_provider``, backed by Gemini as a fallback when
+        ``GOOGLE_API_KEY`` is set.
 
     Raises:
         ValueError: If an unrecognized provider is configured, or the
@@ -183,10 +304,15 @@ def get_llm_provider() -> LLMProvider:
     """
     settings = get_settings().llm
     if settings.llm_provider == "groq":
-        return GroqProvider(settings)
-    if settings.llm_provider == "ollama":
-        return OllamaProvider(settings)
-    raise ValueError(f"Unknown LLM provider: {settings.llm_provider!r}")
+        primary: LLMProvider = GroqProvider(settings)
+    elif settings.llm_provider == "ollama":
+        primary = OllamaProvider(settings)
+    else:
+        raise ValueError(f"Unknown LLM provider: {settings.llm_provider!r}")
+    if settings.google_api_key:
+        logger.info("LLM fallback enabled: '%s' -> 'google' (%s).", primary.provider_name, settings.google_model)
+        return FallbackProvider(primary, GoogleProvider(settings), settings.llm_timeout_seconds)
+    return primary
 
 
 async def complete_with_retry(provider: LLMProvider, system_prompt: str, user_prompt: str, settings: LLMSettings) -> LLMCompletion:
@@ -207,11 +333,12 @@ async def complete_with_retry(provider: LLMProvider, system_prompt: str, user_pr
     """
     from app.ai.exceptions import LLMProviderError, LLMTimeoutError
 
+    call_timeout = settings.llm_timeout_seconds * getattr(provider, "timeout_multiplier", 1)
     last_exception: Exception | None = None
     for attempt in range(settings.llm_max_retries + 1):
         started = time.perf_counter()
         try:
-            return await asyncio.wait_for(provider.complete(system_prompt, user_prompt), timeout=settings.llm_timeout_seconds)
+            return await asyncio.wait_for(provider.complete(system_prompt, user_prompt), timeout=call_timeout)
         except asyncio.TimeoutError as exc:
             last_exception = exc
             logger.warning(

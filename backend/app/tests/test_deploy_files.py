@@ -24,7 +24,7 @@ PROMPTED_VALUES = {
     "DATABASE_URL": "postgresql://u:p@ep-x-pooler.eu-central-1.aws.neon.tech/db?sslmode=require&channel_binding=require",
     "REDIS_HOST": "x.upstash.io", "REDIS_PORT": "6379", "REDIS_PASSWORD": "tok",
     "QDRANT_URL": "https://x.eu-central-1-0.aws.cloud.qdrant.io:6333", "QDRANT_API_KEY": "key",
-    "CLOUDFLARE_ACCOUNT_ID": "acct", "CLOUDFLARE_API_TOKEN": "cf-tok", "GROQ_API_KEY": "gsk",
+    "CLOUDFLARE_ACCOUNT_ID": "acct", "CLOUDFLARE_API_TOKEN": "cf-tok", "GROQ_API_KEY": "gsk", "GOOGLE_API_KEY": "AIza-test",
     "TURNSTILE_SECRET_KEY": "1x0000000000000000000000000000000AA",
     "GITHUB_CLIENT_ID": "id", "GITHUB_CLIENT_SECRET": "secret",
     "GITHUB_REDIRECT_URI": "https://codesage.netlify.app/auth/callback",
@@ -33,7 +33,7 @@ PROMPTED_VALUES = {
 GENERATED_VALUE = "g" * 44  # what Render's generateValue produces: a base64 256-bit string
 # Anything that is a credential must never be a literal in the (public) Blueprint.
 SECRET_KEYS = {
-    "DATABASE_URL", "REDIS_PASSWORD", "QDRANT_API_KEY", "CLOUDFLARE_API_TOKEN", "GROQ_API_KEY", "JWT_SECRET",
+    "DATABASE_URL", "REDIS_PASSWORD", "QDRANT_API_KEY", "CLOUDFLARE_API_TOKEN", "GROQ_API_KEY", "GOOGLE_API_KEY", "JWT_SECRET",
     "TURNSTILE_SECRET_KEY", "GITHUB_CLIENT_SECRET", "INTERNAL_API_TOKEN",
 }
 
@@ -110,7 +110,7 @@ class TestRenderBlueprint:
 
     def test_the_indexer_is_not_given_user_facing_secrets_it_does_not_need(self, blueprint):
         keys = {e["key"] for e in services(blueprint)["codesage-indexer"]["envVars"]}
-        assert not keys & {"JWT_SECRET", "TURNSTILE_SECRET_KEY", "GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET", "GROQ_API_KEY", "CORS_ORIGINS"}
+        assert not keys & {"JWT_SECRET", "TURNSTILE_SECRET_KEY", "GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET", "GROQ_API_KEY", "GOOGLE_API_KEY", "CORS_ORIGINS"}
 
     @pytest.mark.parametrize(("service_name", "role"), [("codesage-api", "api"), ("codesage-indexer", "indexer")])
     def test_each_services_environment_satisfies_the_apps_production_startup_guards(

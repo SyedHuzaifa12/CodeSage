@@ -298,6 +298,11 @@ class LLMSettings(BaseSettings):
     llm_provider: Literal["groq", "ollama"] = "groq"
     groq_api_key: Optional[SecretStr] = None
     groq_model: str = "openai/gpt-oss-120b"
+    # Google Gemini, used only as a fallback when the primary provider fails (rate limit, outage, timeout). Setting the
+    # key is what turns the fallback on; there is no separate switch.
+    google_api_key: Optional[SecretStr] = None
+    google_model: str = "gemini-2.5-flash"
+    google_thinking_budget: Optional[int] = 0  # None = do not send; 0 turns off Gemini 2.5 thinking so answers are not starved
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "llama3.1"
 
