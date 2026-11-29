@@ -15,6 +15,35 @@ import { cn, formatNumber } from "@/lib/utils";
 /** Long enough that a small repository has certainly finished; after this a stuck task is plausible. */
 const SLOW_AFTER_MS = 4 * 60_000;
 
+/**
+ * ADR-041: how long the clone step can sit "active" before we try waking the indexer directly from the browser.
+ *
+ * A sleeping hosted indexer (Render free tier) only reliably wakes from a real, uninterrupted browser request —
+ * the backend's own server-to-server wake call gives up too early and can get stuck in a loop that never
+ * completes (confirmed live, 2026-11-29). This nudge is a pure fallback: harmless if the indexer was already
+ * awake (the request just succeeds instantly and does nothing useful), and never required for correctness —
+ * the backend's own wake/heartbeat calls (now with a longer timeout, see backend config) are still what
+ * actually dispatches the job; this only helps a cold host answer them.
+ */
+const INDEXER_WAKE_AFTER_MS = 60_000;
+/** Repeat the nudge at this cadence while still stuck, matching the backend's own keep-alive cadence. */
+const INDEXER_WAKE_REPEAT_MS = 60_000;
+
+/**
+ * Fire a single, best-effort, no-cors request to wake a sleeping hosted indexer directly from the browser.
+ *
+ * ``no-cors`` is deliberate: we don't need to read the response (or even know it succeeded) — we only need
+ * Render to see a real inbound request to the indexer's own public origin, which is what reliably wakes a
+ * sleeping free instance. Never throws; a failed/blocked attempt is simply a no-op.
+ */
+export function pingIndexerDirectly(): void {
+  const url = process.env.NEXT_PUBLIC_INDEXER_HEALTH_URL;
+  if (!url) return; // unset in local development, where there is no separate indexer host to wake
+  fetch(`${url.replace(/\/+$/, "")}/health/live`, { mode: "no-cors", cache: "no-store" }).catch(() => {
+    // best-effort only — nothing useful to do with a failure here
+  });
+}
+
 function formatBytes(b: number): string {
   if (b >= 1e6) return `${(b / 1e6).toFixed(1)} MB`;
   if (b >= 1e3) return `${(b / 1e3).toFixed(1)} KB`;
@@ -76,11 +105,23 @@ export function OnboardingNarrative({ repository }: { repository: Repository }) 
   const [now, setNow] = useState(Date.now());
   const [deleting, setDeleting] = useState(false);
 
+  const stillCloning = !cloned && !cloneFailed;
+
   useEffect(() => {
-    if (!indexing) return;
+    if (!indexing && !stillCloning) return;
     const iv = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(iv);
-  }, [indexing]);
+  }, [indexing, stillCloning]);
+
+  // ADR-041: while the clone step is stuck, periodically nudge a possibly-sleeping hosted indexer directly
+  // from the browser — a pure reliability fallback, see pingIndexerDirectly()'s own docstring.
+  useEffect(() => {
+    if (!stillCloning) return;
+    const iv = setInterval(() => {
+      if (Date.now() - startedAt >= INDEXER_WAKE_AFTER_MS) pingIndexerDirectly();
+    }, INDEXER_WAKE_REPEAT_MS);
+    return () => clearInterval(iv);
+  }, [stillCloning, startedAt]);
 
   const elapsed = Math.max(0, Math.round((now - startedAt) / 1000));
   const ws = workspace.data;
