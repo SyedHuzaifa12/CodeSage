@@ -4,11 +4,22 @@ from __future__ import annotations
 import uuid
 from pathlib import Path
 
+import pytest
+import pytest_asyncio
+
 from app.ai.engine.context import build_context, select_evidence
 from app.ai.schemas.intent import QueryIntent
 from app.core.config import Settings
+from app.db.postgres import check_postgres_connection, get_session_factory
 from app.models.repository import Repository
 from app.retrieval.schemas import EvidenceResult
+
+
+@pytest_asyncio.fixture
+async def infra():
+    if not await check_postgres_connection():
+        pytest.skip("Postgres not reachable — skipping integration test.")
+    yield
 
 REPO = uuid.uuid4()
 
@@ -139,39 +150,50 @@ class TestSelectEvidence:
         assert (176, 215) not in kept_ranges  # 4th candidate still correctly excluded
 
 
+@pytest.mark.asyncio
 class TestBuildContext:
-    def test_reads_actual_source_text(self, tmp_path: Path) -> None:
+    """ADR-040: build_context now reads evidence text DB-first (KnowledgeChunk.content),
+    disk-fallback second — these tests use a random, never-persisted REPO id, so every
+    DB lookup here correctly finds no row and falls through to the same disk read this
+    suite already exercised pre-ADR-040; the live-Postgres connection is still required
+    because the DB lookup itself is a real query, not a mock.
+    """
+
+    async def test_reads_actual_source_text(self, infra, tmp_path: Path) -> None:
         (tmp_path / "auth.py").write_text("def login():\n    return True\n")
         repository = Repository(id=REPO, name="r", local_path=str(tmp_path), status="ready")
         evidence = [make_evidence(1, "auth.py", 0.9, symbol_name="login", start_line=1, end_line=2)]
         cfg = Settings().ai
 
-        context_text, enriched = build_context(repository, evidence, QueryIntent.GENERAL, cfg)
+        async with get_session_factory()() as session:
+            context_text, enriched = await build_context(session, repository, evidence, QueryIntent.GENERAL, cfg)
 
         assert "def login():" in context_text
         assert "auth.py" in context_text
         assert len(enriched) == 1
         assert enriched[0]["text"] is not None
 
-    def test_missing_file_does_not_crash(self, tmp_path: Path) -> None:
+    async def test_missing_file_does_not_crash(self, infra, tmp_path: Path) -> None:
         repository = Repository(id=REPO, name="r", local_path=str(tmp_path), status="ready")
         evidence = [make_evidence(1, "does_not_exist.py", 0.9)]
         cfg = Settings().ai
 
-        context_text, enriched = build_context(repository, evidence, QueryIntent.GENERAL, cfg)
+        async with get_session_factory()() as session:
+            context_text, enriched = await build_context(session, repository, evidence, QueryIntent.GENERAL, cfg)
 
         assert "source text unavailable" in context_text
         assert len(enriched) == 1
         assert enriched[0]["text"] is None
 
-    def test_empty_evidence_produces_placeholder_context(self, tmp_path: Path) -> None:
+    async def test_empty_evidence_produces_placeholder_context(self, infra, tmp_path: Path) -> None:
         repository = Repository(id=REPO, name="r", local_path=str(tmp_path), status="ready")
         cfg = Settings().ai
-        context_text, enriched = build_context(repository, [], QueryIntent.GENERAL, cfg)
+        async with get_session_factory()() as session:
+            context_text, enriched = await build_context(session, repository, [], QueryIntent.GENERAL, cfg)
         assert enriched == []
         assert "no repository evidence" in context_text.lower()
 
-    def test_respects_context_char_budget(self, tmp_path: Path) -> None:
+    async def test_respects_context_char_budget(self, infra, tmp_path: Path) -> None:
         (tmp_path / "big.py").write_text("x" * 5000 + "\n")
         (tmp_path / "big2.py").write_text("y" * 5000 + "\n")
         repository = Repository(id=REPO, name="r", local_path=str(tmp_path), status="ready")
@@ -182,12 +204,13 @@ class TestBuildContext:
         cfg = Settings()
         cfg.ai.max_context_chars = 1000
 
-        context_text, enriched = build_context(repository, evidence, QueryIntent.GENERAL, cfg.ai)
+        async with get_session_factory()() as session:
+            context_text, enriched = await build_context(session, repository, evidence, QueryIntent.GENERAL, cfg.ai)
 
         assert len(context_text) <= 1000 + 500  # generous slack for headers/delimiters
         assert len(enriched) <= 1
 
-    def test_architecture_overview_includes_repository_summary(self, tmp_path: Path) -> None:
+    async def test_architecture_overview_includes_repository_summary(self, infra, tmp_path: Path) -> None:
         from app.models.repository_intelligence import RepositoryIntelligence
 
         repository = Repository(id=REPO, name="r", local_path=str(tmp_path), status="ready")
@@ -197,7 +220,55 @@ class TestBuildContext:
         )
         cfg = Settings().ai
 
-        context_text, _ = build_context(repository, [], QueryIntent.ARCHITECTURE_OVERVIEW, cfg, intelligence)
+        async with get_session_factory()() as session:
+            context_text, _ = await build_context(
+                session, repository, [], QueryIntent.ARCHITECTURE_OVERVIEW, cfg, intelligence
+            )
 
         assert "Repository Summary" in context_text
         assert "app.py" in context_text
+
+    async def test_prefers_persisted_chunk_content_over_disk_even_when_disk_is_unavailable(self, infra) -> None:
+        """ADR-040's actual fix, proven directly: simulates the hosted deployment topology
+        (codesage-api and codesage-indexer have separate, ephemeral disks) by pointing
+        ``local_path`` at a directory that does not exist at all — the old, disk-only
+        code path would return no text for every candidate here, exactly reproducing the
+        live-reported "insufficient evidence" bug on every question. With a real
+        persisted ``KnowledgeChunk.content`` row and no disk access at all, the fix must
+        still recover the evidence text.
+        """
+        from app.models.knowledge_chunk import KnowledgeChunk
+        from app.models.file import File
+        from app.repository import repository as repository_db
+
+        repo_id = uuid.uuid4()
+        file_id = uuid.uuid4()
+        async with get_session_factory()() as session:
+            repository = Repository(
+                id=repo_id, name=f"adr040-no-disk-test-{uuid.uuid4().hex[:8]}",
+                local_path="/this/path/does/not/exist/on/this/disk", status="ready", indexing_status="indexed",
+            )
+            session.add(repository)
+            file_row = File(id=file_id, repository_id=repo_id, path="app.py", language="python")
+            session.add(file_row)
+            await session.flush()
+            chunk = KnowledgeChunk(
+                id=uuid.uuid4(), repository_id=repo_id, file_id=file_id, chunk_index=0, chunk_type="fallback",
+                start_line=1, end_line=2, char_count=30, language="python", content_hash="x", file_content_hash="x",
+                embedding_model_version="v1", content="def login():\n    return True\n",
+            )
+            session.add(chunk)
+            await session.commit()
+
+            evidence = [make_evidence(1, "app.py", 0.9, start_line=1, end_line=2)]
+            evidence[0] = evidence[0].model_copy(update={"file_id": file_id, "chunk_id": chunk.id})
+            cfg = Settings().ai
+
+            try:
+                context_text, enriched = await build_context(session, repository, evidence, QueryIntent.GENERAL, cfg)
+                assert "def login():" in context_text
+                assert enriched[0]["text"] is not None
+                assert "return True" in enriched[0]["text"]
+            finally:
+                await repository_db.delete(session, repository)
+                await session.commit()

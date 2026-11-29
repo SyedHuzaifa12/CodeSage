@@ -20,10 +20,13 @@ import time
 from functools import lru_cache
 from typing import Protocol
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.config import RetrievalSettings, get_settings
 from app.models.repository import Repository
 from app.repository.utils import resolve_repository_file_path
 from app.retrieval.candidates import Candidate
+from app.retrieval.repository import get_chunk_content_by_exact_id, get_chunk_content_by_overlap
 
 logger = logging.getLogger("codesage.retrieval.reranking")
 
@@ -105,10 +108,22 @@ def get_rerank_provider() -> RerankProvider:
 def read_candidate_text(repository: Repository, candidate: Candidate, max_chars: int = 4000) -> str | None:
     """Re-read a candidate's exact source lines from the repository's local clone.
 
-    Chunk text is never persisted in Postgres or Qdrant (Sprint 3
-    stores only line ranges + embeddings) — reranking needs the actual
-    text, so it's read back from disk, bounded to this one candidate's
-    known line range (never a full-file scan).
+    DISK-ONLY fallback — prefer ``read_candidate_text_async`` (ADR-040),
+    which tries the persisted ``KnowledgeChunk.content`` first and only
+    falls back to this function when nothing was ever persisted (chunks
+    created before ADR-032, or whose content exceeded the persistence
+    cap). Kept as its own function because it needs no DB session and
+    is still exercised directly by existing tests/callers that only
+    have a ``Repository`` object in hand.
+
+    In the hosted deployment (``render.yaml``, ADR-028/030), the
+    ``codesage-api`` service that answers questions and the
+    ``codesage-indexer`` service that clones/indexes a repository are
+    two separate processes with separate, ephemeral disks — the API
+    service never has the clone this function needs, so it always
+    returns ``None`` there. This is the reason ``read_candidate_text_async``
+    exists at all: it is the only one of these two functions that works
+    in that deployment topology.
 
     Args:
         repository: The owning repository (for its local clone path).
@@ -117,9 +132,10 @@ def read_candidate_text(repository: Repository, candidate: Candidate, max_chars:
 
     Returns:
         The candidate's source text, or ``None`` if it can no longer be
-        read (file deleted/renamed/binary since indexing) — the caller
-        must treat this as "skip reranking for this one candidate", not
-        a fatal error.
+        read (file deleted/renamed/binary since indexing, or the local
+        clone this process needs simply isn't on this disk) — the
+        caller must treat this as "skip reranking for this one
+        candidate", not a fatal error.
     """
     if candidate.start_line is None or candidate.end_line is None:
         return None
@@ -132,3 +148,55 @@ def read_candidate_text(repository: Repository, candidate: Candidate, max_chars:
         return text[:max_chars] if text.strip() else None
     except (OSError, UnicodeDecodeError):
         return None
+
+
+async def read_candidate_text_async(
+    session: AsyncSession | None, repository: Repository, candidate: Candidate, max_chars: int = 4000
+) -> str | None:
+    """Read a candidate's source text, preferring the database over the local disk clone (ADR-040).
+
+    Tries, in order:
+      1. An exact ``KnowledgeChunk.content`` lookup by the candidate's
+         own ``chunk_id`` (set for semantic and chunk-content-lexical
+         candidates — the common case, and an exact match since the
+         candidate's line range *is* that chunk's line range).
+      2. A best-overlapping chunk for the same file (for a symbol/file
+         lexical candidate, which carries only the symbol's own line
+         range, not a chunk id).
+      3. ``read_candidate_text`` (disk), only if neither DB lookup found
+         anything — covers chunks created before ADR-032 or whose text
+         exceeded the persistence cap; this is also what makes local
+         development (where the clone is always on disk) behave exactly
+         as before for any content the DB doesn't have.
+
+    This function is what actually fixes evidence/context construction
+    in the hosted deployment (``render.yaml``): the DB (Postgres via
+    Neon) is shared and always reachable from both services, unlike the
+    local disk, which is not.
+
+    Args:
+        session: The active database session, or ``None`` to skip the
+            DB lookups and go straight to the disk fallback (used only
+            by tests that construct a service without a real session —
+            production code always has a real one).
+        repository: The owning repository (for its id and, if needed,
+            its local clone path for the disk fallback).
+        candidate: The candidate to read text for.
+        max_chars: Safety cap in case of a pathological line range.
+
+    Returns:
+        The candidate's source text, or ``None`` if it could not be
+        found anywhere (DB or disk).
+    """
+    if session is not None:
+        if candidate.chunk_id is not None:
+            content = await get_chunk_content_by_exact_id(session, repository.id, candidate.chunk_id)
+            if content:
+                return content[:max_chars]
+        if candidate.start_line is not None and candidate.end_line is not None:
+            content = await get_chunk_content_by_overlap(
+                session, repository.id, candidate.file_id, candidate.start_line, candidate.end_line
+            )
+            if content:
+                return content[:max_chars]
+    return read_candidate_text(repository, candidate, max_chars=max_chars)

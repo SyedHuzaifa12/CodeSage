@@ -1177,3 +1177,81 @@ none exist in this environment (no Render API key, no Neon direct connection str
   not the hosted network/TLS configuration itself, which Phase 6's own tests (`test_hosting_config.py`, excluded
   here as unrelated in-progress work on this branch) already cover separately.
 
+---
+
+## ADR-040 — Evidence Text Reads Are Database-First, Disk-Fallback (Fixes Hosted Deployment's Total Evidence Failure)
+
+**Status:** Accepted. Amends `read_candidate_text`'s role established in Sprint 3/ADR-032 (does not rewrite its
+body — that function is kept, unchanged, as the disk-only fallback).
+
+**Context**
+Live production testing (a freshly-indexed repository, `chalk/chalk`, asked through the deployed site at
+`codesage-ai-ask.netlify.app`) found that **every single AskAI question returned "insufficient evidence" / "cannot
+determine from the provided evidence,"** despite the Sources panel showing real, correctly-ranked citations
+(real file paths and line ranges from `lib/index.js`, `package.json`, etc.) — meaning retrieval was working
+correctly (Postgres/Qdrant metadata, which is shared/persistent, surfaced real candidates), but the actual
+evidence *text* handed to the LLM was empty for every candidate, on every question, with no exception.
+
+Root cause, confirmed by reading the code and then live-reproducing it: `app/retrieval/reranking.py::read_candidate_text`
+(used both by reranking, `retrieval/service.py`, and — critically — by context construction,
+`ai/engine/context.py::build_context`, which builds the actual text block sent to the LLM) re-reads a candidate's
+source lines from `repository.local_path` **on local disk**, every single time a question is asked. Its own
+docstring, written at Sprint 3, said chunk text "is never persisted in Postgres or Qdrant" — true at the time, but
+made stale by ADR-032 (2026-11-27), which added `KnowledgeChunk.content` specifically so lexical full-text search
+wouldn't need a disk read. That column was wired into lexical search, but **never into the two places that
+actually build what the LLM sees** (reranking and context construction) — they kept reading from disk
+unconditionally.
+
+This is harmless in local development (`docker-compose.yml`: one backend container, one shared `repository_storage`
+volume, the clone is always where it was written). It is fatal in the hosted deployment: `render.yaml` runs
+`codesage-api` (answers every user-facing question, `ROLE=api`) and `codesage-indexer` (clones and indexes a
+repository, `ROLE=indexer`) as **two separate Render free-tier web services, each with its own ephemeral,
+non-shared disk** (`render.yaml`'s own comment: "the container disk is ephemeral"). The indexer clones a repository
+onto *its* disk; the API service that later answers a question about that repository has never had that clone on
+*its* disk at all. Every `read_candidate_text` call there hits an `OSError` (file not found), caught and turned
+into `None`, for every candidate, on every question — hence 100% of answers reporting "insufficient evidence"
+despite correct retrieval.
+
+**Decision**
+Added `read_candidate_text_async` (`app/retrieval/reranking.py`), which tries, in order: (1) an exact
+`KnowledgeChunk.content` lookup by the candidate's own `chunk_id` when it has one (semantic and chunk-content-lexical
+candidates — an exact match, since the candidate's line range *is* that chunk's line range); (2) a best-overlapping
+chunk for the same file when it doesn't (a symbol/file-metadata lexical candidate carries only the symbol's own
+line range, not a chunk id — `app/retrieval/repository.py::get_chunk_content_by_overlap`, ranked by line-range
+overlap); (3) the original `read_candidate_text` (disk) only if neither database lookup found anything — covering
+chunks created before ADR-032, or whose text exceeded the persistence cap, and keeping local development's
+behavior identical for any content the database doesn't have. Both call sites (`retrieval/service.py`'s reranking
+step, `ai/engine/context.py`'s `build_context`) now use the async, database-first version;
+`ai/engine/orchestrator.py`'s context-construction node threads the request's real session through. `read_candidate_text`
+itself is unchanged — kept as the disk-only primitive the new function falls back to, and still directly tested.
+
+**Rationale**
+- The database (Neon Postgres, in the hosted deployment) is the one storage layer both `codesage-api` and
+  `codesage-indexer` always share and can always reach — unlike either service's own local disk. Routing evidence
+  reads through it is the structurally correct fix for the two-service topology `render.yaml` already
+  establishes, not a workaround.
+- ADR-032 already did the hard part (persisting chunk text, with its own size cap and backfill story) for a
+  different reason (lexical search); this ADR's job was narrower — recognizing that the exact same column
+  silently fixes a second, more severe problem once wired into the two places that still bypassed it.
+- Disk is kept as a fallback, not removed, so nothing regresses for content created before ADR-032's backfill, and
+  local development (where disk access is free and the clone is always current) needs no behavior change.
+
+**Consequences / Trade-offs**
+- (+) Live-reproduced and live-fixed in this session: with a real indexed repository's local clone directory
+  hidden entirely (directly simulating the hosted api/indexer disk split), `AIOrchestratorService.ask()` now
+  returns a correctly grounded, cited answer — before this fix, the same simulation reproduces exactly the
+  reported production symptom (every candidate's text comes back empty).
+- (+) No migration needed — `KnowledgeChunk.content` already exists and is already populated for any repository
+  indexed since ADR-032 landed, including ones indexed live on the hosted `codesage-indexer` service.
+- (–) A repository indexed *before* ADR-032 (or whose chunk content was never backfilled) still depends on the
+  disk fallback for evidence text — in the hosted deployment specifically, such a repository would need
+  `backend/scripts/backfill_chunk_content.py` run against it (or a re-index) before this fix actually helps it;
+  this is the same, already-documented backfill story ADR-032 established, not a new gap.
+- (–) This was not caught by any of the four prior `docs/ASKAI_*` audits or the full-platform audit (ADR-039)
+  because none of them had real Render/Neon credentials to test the live, two-service hosted topology — only
+  local Docker testing, where the bug cannot reproduce at all. Recorded here as a gap in this project's own test
+  coverage: nothing currently exercises "disk unavailable" as a first-class scenario in CI/local tests before a
+  human found it live. The new regression test in `test_ai_context.py`
+  (`test_prefers_persisted_chunk_content_over_disk_even_when_disk_is_unavailable`) closes this specific gap going
+  forward by constructing a repository whose `local_path` does not exist on disk at all.
+

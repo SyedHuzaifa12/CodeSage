@@ -121,7 +121,9 @@ async def _context_construction_node(state: AIGraphState) -> dict:
 
     cfg = state["settings"].ai
     intelligence = await ingestion_db.get_intelligence(state["session"], state["repository_id"])
-    context_text, enriched = build_context(state["repository"], state["selected_results"], state["intent"].intent, cfg, intelligence)
+    context_text, enriched = await build_context(
+        state["session"], state["repository"], state["selected_results"], state["intent"].intent, cfg, intelligence
+    )
     return {
         "selected_evidence": enriched, "context_text": context_text,
         "stage_latency_ms": _record(state, "context_construction", started),
