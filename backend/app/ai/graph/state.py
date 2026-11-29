@@ -24,11 +24,11 @@ from app.retrieval.schemas import EvidenceResult, RetrievalQueryData
 class EvidenceWithText(TypedDict, total=False):
     """One selected evidence item, enriched with its actual source text.
 
-    ``app.retrieval.schemas.EvidenceResult`` never carries source text
-    (Sprint 3 doesn't persist chunk text anywhere) — this is that same
-    evidence item plus the text read back from disk for this request
-    (see ``ai/engine/context.py``, reusing
-    ``app.retrieval.reranking.read_candidate_text``).
+    ``app.retrieval.schemas.EvidenceResult`` never carries source text —
+    this is that same evidence item plus the text fetched for this
+    request (see ``ai/engine/context.py``, reusing
+    ``app.retrieval.reranking.read_candidate_text_async``, which prefers
+    the persisted ``KnowledgeChunk.content`` over a disk re-read; ADR-040).
     """
 
     file_path: str

@@ -32,7 +32,7 @@ from app.retrieval.cache import get_cached_result, get_corpus_version, set_cache
 from app.retrieval.candidates import Candidate, deduplicate, fuse_and_rank, query_has_test_intent
 from app.retrieval.exceptions import InvalidQueryError
 from app.retrieval.lexical import get_lexical_candidates
-from app.retrieval.reranking import get_rerank_provider, read_candidate_text
+from app.retrieval.reranking import get_rerank_provider, read_candidate_text_async
 from app.retrieval.repository import get_symbols_by_ids
 from app.retrieval.schemas import EvidenceResult, RetrievalQueryData, RetrievalStats, SourceScore
 from app.retrieval.semantic import get_semantic_candidates
@@ -303,7 +303,7 @@ class RetrievalService:
         texts: list[str] = []
         rerankable: list[Candidate] = []
         for candidate in candidates:
-            text = read_candidate_text(repository, candidate, max_chars=max_chars)
+            text = await read_candidate_text_async(self._session, repository, candidate, max_chars=max_chars)
             if text:
                 texts.append(text)
                 rerankable.append(candidate)

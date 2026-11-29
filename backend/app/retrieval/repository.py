@@ -187,6 +187,67 @@ async def search_chunk_content_by_query(
     return [(row[0], row[1], float(row[2])) for row in result.all()]
 
 
+async def get_chunk_content_by_exact_id(session: AsyncSession, repository_id: uuid.UUID, chunk_id: uuid.UUID) -> Optional[str]:
+    """Fetch one chunk's persisted source text by its own id (ADR-040).
+
+    Args:
+        session: The active database session.
+        repository_id: The owning repository's UUID (isolation boundary).
+        chunk_id: The exact ``KnowledgeChunk.id`` to fetch.
+
+    Returns:
+        The chunk's persisted ``content``, or ``None`` if the chunk
+        doesn't exist, belongs to a different repository, or was never
+        backfilled with content (``content IS NULL``).
+    """
+    stmt = select(KnowledgeChunk.content).where(
+        KnowledgeChunk.id == chunk_id,
+        KnowledgeChunk.repository_id == repository_id,
+        KnowledgeChunk.content.is_not(None),
+    )
+    result = await session.execute(stmt)
+    return result.scalar_one_or_none()
+
+
+async def get_chunk_content_by_overlap(
+    session: AsyncSession, repository_id: uuid.UUID, file_id: uuid.UUID, start_line: int, end_line: int
+) -> Optional[str]:
+    """Find a chunk's persisted source text by file + overlapping line range (ADR-040).
+
+    Used when a candidate has no ``chunk_id`` of its own (a symbol/file
+    lexical match carries only the symbol's own line range, not a chunk
+    id) — picks whichever persisted chunk for this file overlaps the
+    candidate's range the most, so a symbol-sized candidate still
+    recovers real text instead of nothing.
+
+    Args:
+        session: The active database session.
+        repository_id: The owning repository's UUID (isolation boundary).
+        file_id: The file the candidate belongs to.
+        start_line: The candidate's first line (1-indexed, inclusive).
+        end_line: The candidate's last line (1-indexed, inclusive).
+
+    Returns:
+        The best-overlapping chunk's persisted ``content``, or ``None``
+        if no chunk for this file has any content.
+    """
+    overlap_lines = func.least(KnowledgeChunk.end_line, end_line) - func.greatest(KnowledgeChunk.start_line, start_line)
+    stmt = (
+        select(KnowledgeChunk.content)
+        .where(
+            KnowledgeChunk.repository_id == repository_id,
+            KnowledgeChunk.file_id == file_id,
+            KnowledgeChunk.content.is_not(None),
+            KnowledgeChunk.start_line <= end_line,
+            KnowledgeChunk.end_line >= start_line,
+        )
+        .order_by(overlap_lines.desc())
+        .limit(1)
+    )
+    result = await session.execute(stmt)
+    return result.scalar_one_or_none()
+
+
 async def get_symbols_by_qualified_names(
     session: AsyncSession, repository_id: uuid.UUID, qualified_names: list[str], limit: int
 ) -> list[tuple[Symbol, str]]:

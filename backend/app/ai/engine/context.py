@@ -12,12 +12,14 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.ai.graph.state import EvidenceWithText
 from app.ai.schemas.intent import QueryIntent
 from app.core.config import AISettings
 from app.models.repository import Repository
 from app.models.repository_intelligence import RepositoryIntelligence
-from app.retrieval.reranking import read_candidate_text
+from app.retrieval.reranking import read_candidate_text_async
 from app.retrieval.schemas import EvidenceResult
 
 logger = logging.getLogger("codesage.ai.engine.context")
@@ -153,15 +155,25 @@ def _format_evidence_block(index: int, item: EvidenceResult, text: Optional[str]
     return f"{header}\n```\n{text}\n```"
 
 
-def build_context(
-    repository: Repository, evidence: list[EvidenceResult], intent: QueryIntent, cfg: AISettings,
+async def build_context(
+    session: AsyncSession, repository: Repository, evidence: list[EvidenceResult], intent: QueryIntent, cfg: AISettings,
     intelligence: Optional[RepositoryIntelligence] = None,
 ) -> tuple[str, list[EvidenceWithText]]:
     """Build the deterministic, budget-bounded context text sent to the LLM.
 
+    ADR-040: evidence text is read via ``read_candidate_text_async``,
+    which prefers the persisted ``KnowledgeChunk.content`` (Postgres,
+    reachable from every process) over a local disk re-read — the
+    disk-only version of this function silently returned no text at all
+    in the hosted deployment, where the API process answering a
+    question and the indexer process that cloned the repository are two
+    separate services with separate, ephemeral disks (see
+    ``render.yaml``).
+
     Args:
-        repository: The owning repository (for its local clone path —
-            source text is read from disk, never persisted; see Sprint 3).
+        session: The active database session (for the DB-first text lookup).
+        repository: The owning repository (for its id, and its local
+            clone path if a disk fallback read is needed).
         evidence: The already-selected evidence (see ``select_evidence``).
         intent: The classified query intent.
         cfg: AI Engine settings (context character budget).
@@ -194,7 +206,7 @@ def build_context(
         if remaining_budget <= 0:
             break
         per_item_cap = min(_PER_ITEM_CHAR_CAP, remaining_budget)
-        text = read_candidate_text(repository, item, max_chars=per_item_cap)
+        text = await read_candidate_text_async(session, repository, item, max_chars=per_item_cap)
         block = _format_evidence_block(index, item, text)
         if len(block) > remaining_budget:
             break  # keep whole evidence items only — never cut one mid-block
