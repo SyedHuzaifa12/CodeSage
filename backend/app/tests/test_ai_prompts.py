@@ -13,7 +13,13 @@ from app.ai.schemas.intent import QueryIntent
 
 
 def test_prompt_version_bumped_for_this_materially_changed_prompt() -> None:
-    assert PROMPT_VERSION == "v2"
+    assert PROMPT_VERSION == "v3"
+
+
+def test_rule_9_external_dependency_attribution_is_present() -> None:
+    """ADR-042: a new rule teaching the model to name a declared external dependency explicitly."""
+    assert "External Dependencies" in _GROUNDING_RULES
+    assert "name the dependency" in _GROUNDING_RULES
 
 
 class TestGroundingRulesStillPresentVerbatim:

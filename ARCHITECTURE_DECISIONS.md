@@ -1329,3 +1329,83 @@ mechanism:
   The fix is validated by reproducing the one action that is known to work, not by a confirmed mechanism for why
   the alternative doesn't.
 
+---
+
+## ADR-042 — Explicit External-Dependency Attribution in AskAI Answers
+
+**Status:** Accepted.
+
+**Context**
+Live testing against a freshly-indexed `expressjs/express` (a materially larger, more complex repository than
+any previously benchmarked one) surfaced several "insufficient evidence" / vague non-answers for implementation
+questions that read as retrieval failures at first glance: "How does `app.get()`/`app.post()` register a route?",
+"What does `Router.prototype.handle` do?", "How does middleware chaining (`next()`) work?". Investigating by
+indexing the same repository locally and inspecting the actual files/symbols found the real explanation: modern
+Express (5.3.0, confirmed via `package.json`) extracted its core routing implementation into a separate npm
+package, `router` (listed in `package.json`'s own `dependencies`) — `lib/router/` genuinely does not exist in this
+repository's own source at all. The AI's vague non-answers were **correct and honest** — the functionality truly
+isn't present in the indexed evidence — but unsatisfyingly imprecise compared to what a reader actually wants:
+"this is implemented by the `router` package, an external dependency, not by this repository's own source."
+
+**Decision**
+1. **`app/retrieval/repository.py`**: new `get_file_content_by_path`, a DB-first (never disk, per ADR-040's
+   principle) read of one exact file's full persisted text, reconstructed from however many `KnowledgeChunk` rows
+   it took (a manifest large enough to have many dependencies — Express's own `package.json` is one real,
+   live-reproduced example — is not always exactly one chunk; an earlier draft of this function assumed it was
+   and silently returned a truncated, invalid-JSON prefix, caught and fixed during this same session's live
+   validation).
+2. **`app/ai/engine/context.py`**: new `_build_dependency_context_block`, which looks for `package.json` or
+   `requirements.txt`, parses a flat dependency-name list (deliberately permissive — a malformed/unparseable
+   manifest degrades to "say nothing", never an exception), and adds one small, fixed-size `[External
+   Dependencies]` context block to every question's context (cheap: one extra DB query, a capped list of at most
+   40 names) — not gated by intent, since any question type can turn out to be asking about a dependency's job.
+3. **`app/ai/prompts/templates.py`**: new rule 9, `PROMPT_VERSION` `v2` → `v3`: when a question is about
+   functionality provided by one of the *exact* names in that block, and there is concrete evidence of delegation
+   to it (a `require()`/`import` naming it, visible in the evidence — not a guess), name it explicitly instead of
+   a generic non-answer.
+
+**A real near-miss, caught and fixed before shipping:** an initial version of rule 9 caused a *new* failure mode
+live: asked "how does `app.get()` register a route", the model answered "this is supplied by the **express**
+package, an external dependency" — `app.get` is not actually external at all; it is defined directly in this
+repository's own `lib/application.js:471-472` via `methods.forEach(function (method) { app[method] = ... })`, a
+dynamically-defined method whose literal name never appears in its own definition site, a different and separate
+retrieval-quality limitation (not fixed by this ADR) from genuine external delegation. "Express" was also not even
+one of the listed dependency names (a package cannot depend on itself) — the model invented an attribution that
+sounded plausible but was unsupported, exactly what rule 1 forbids, and verification could not catch it because it
+carries no file/line citation of the kind verification checks. Rule 9 was tightened, before shipping, to require
+(a) the named package be an exact match against the provided list and (b) concrete delegation evidence (e.g. a
+`require(...)` call), explicitly distinguishing "truly external" from "defined dynamically, just hard to find" —
+re-tested live: the corrected prompt no longer names a non-listed package and falls back to an honest
+insufficient-evidence answer for the `app.get()` case, while still correctly attributing `Router.prototype.handle`
+to the `router` package (real evidence: `var Router = require('router')`, `lib/express.js:19`, present in the same
+context).
+
+**Rationale**
+- A repository-scoped RAG system cannot and should not describe a dependency's own internals (it was never given
+  that dependency's source) — the fix is entirely about *naming the gap precisely*, never about pretending to
+  know what the dependency's code does.
+- DB-first (ADR-040's principle, applied consistently): the dependency list is read the same safe way every other
+  piece of evidence text now is, so this feature works identically in the hosted two-service deployment.
+- Requiring concrete delegation evidence (not just "the name happens to be in the list") is what the near-miss
+  above proved necessary — a plausible-sounding but unsupported attribution is exactly as dishonest as inventing a
+  file that doesn't exist, just less obviously so.
+
+**Consequences / Trade-offs**
+- (+) Live-reproduced, fixed, and re-verified: `Router.prototype.handle` now correctly and precisely attributes to
+  the `router` package with real supporting evidence cited; `app.get()` (a case this fix does NOT and should NOT
+  claim to solve) correctly falls back to an honest non-answer rather than a wrong one.
+- (+) Zero LLM calls added, one small capped context block, no new infrastructure.
+- (–) Only recognizes `package.json`/`requirements.txt` (JS/TS and Python ecosystems) — not `go.mod`, `pom.xml`,
+  or other manifest formats; a reasonable, disclosed scope limit given this project's currently-supported parsed
+  languages (Python/JS/TS/Java via Tree-sitter), not a claim of completeness.
+- (–) Prompt compliance remains probabilistic (same inherent class of limitation as every rule in this file,
+  already disclosed in ADR-038) — a question that could use rule 9 may still occasionally not, until broader
+  real-traffic observation.
+- (–) **Does not fix the deeper, separate limitation the near-miss exposed**: a dynamically-defined method (a
+  common, legitimate JS idiom — looping over a list to assign several similarly-named properties) is effectively
+  invisible to both lexical and semantic retrieval when asked about by its runtime name, since that literal name
+  never appears at its own definition site. This is a genuine, real, still-open retrieval-quality gap, explicitly
+  out of this ADR's scope (would require retrieval-level work, not a prompt/context change) and recorded here as a
+  specific, reproducible case (`lib/application.js:471-472`'s `methods.forEach` loop, asked about as `app.get`) for
+  any future retrieval-quality investigation.
+

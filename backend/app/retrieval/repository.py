@@ -248,6 +248,60 @@ async def get_chunk_content_by_overlap(
     return result.scalar_one_or_none()
 
 
+async def get_file_content_by_path(session: AsyncSession, repository_id: uuid.UUID, path: str) -> Optional[str]:
+    """Reconstruct a specific file's full persisted source text by its exact repository-relative path (ADR-042).
+
+    Used to read a small, known-path manifest file (``package.json``, ``requirements.txt``) for
+    dependency-attribution context — never a disk read (see ADR-040's DB-first principle), so this
+    works identically in the hosted deployment's two-service topology.
+
+    A file this small is not always exactly one chunk — a manifest with enough dependencies
+    (Express's own ``package.json`` is one real example, live-reproduced) still gets split into
+    several overlapping fallback windows the same way any other no-top-level-symbol file does
+    (ADR-033). Taking only the first chunk, as an earlier version of this function did, silently
+    returns a truncated, usually-invalid-JSON prefix — this reconstructs the whole file by walking
+    every persisted chunk for this path in line order and only appending each one's *new* lines
+    (skipping whatever a previous chunk's range already covered), rather than naively concatenating
+    overlapping windows.
+
+    Args:
+        session: The active database session.
+        repository_id: The owning repository's UUID (isolation boundary).
+        path: The exact repository-relative file path (e.g. ``"package.json"``).
+
+    Returns:
+        The file's full persisted content (reassembled from however many chunks it took), or
+        ``None`` if the file doesn't exist, was never chunked, or its content was never persisted
+        (pre-ADR-032 data). A chunk with no line range (should not happen for a fallback-chunked
+        file, but guarded against) is skipped rather than raising.
+    """
+    stmt = (
+        select(KnowledgeChunk.content, KnowledgeChunk.start_line, KnowledgeChunk.end_line)
+        .join(File, File.id == KnowledgeChunk.file_id)
+        .where(
+            KnowledgeChunk.repository_id == repository_id,
+            File.path == path,
+            KnowledgeChunk.content.is_not(None),
+        )
+        .order_by(KnowledgeChunk.start_line.asc())
+    )
+    result = await session.execute(stmt)
+    rows = result.all()
+    if not rows:
+        return None
+
+    lines: list[str] = []
+    next_needed_line = 1
+    for content, start_line, end_line in rows:
+        if start_line is None or end_line is None:
+            continue
+        chunk_lines = content.splitlines()
+        skip = max(0, next_needed_line - start_line)
+        lines.extend(chunk_lines[skip:])
+        next_needed_line = max(next_needed_line, end_line + 1)
+    return "\n".join(lines) if lines else None
+
+
 async def get_symbols_by_qualified_names(
     session: AsyncSession, repository_id: uuid.UUID, qualified_names: list[str], limit: int
 ) -> list[tuple[Symbol, str]]:
