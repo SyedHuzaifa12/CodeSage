@@ -12,7 +12,7 @@ import signal
 import subprocess
 import uuid
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Optional
 
 import httpx
@@ -66,6 +66,108 @@ def build_local_path(base_path: Path, repository_id: uuid.UUID) -> Path:
         The path the repository should be cloned into.
     """
     return base_path / str(repository_id)
+
+
+# ADR-031: canonical on-disk path format. ``str(Path(...))`` renders using
+# the OS-native separator of whichever process is running (backslashes on
+# Windows, forward slashes on Linux). Persisting that verbatim into
+# ``Repository.local_path`` meant a repository indexed on one OS silently
+# became unreadable once the backend ran on another (see ADR-031) — nothing
+# throws, ``read_candidate_text``/ingestion/knowledge's re-reads just return
+# ``None``/raise ``OSError``, and the AI pipeline reports "insufficient
+# evidence" as if the content never existed. Forward slashes are parsed
+# correctly as a separator by every OS CodeSage runs on (including Windows
+# dev machines), so that is the one format ever stored or compared against,
+# regardless of which OS performed the write or the read.
+
+
+def to_storage_string(path: Path) -> str:
+    """Render a filesystem path as the canonical POSIX-separator string CodeSage stores.
+
+    Args:
+        path: The path to render (e.g. a freshly computed clone destination).
+
+    Returns:
+        The path as a string using ``/`` separators only.
+    """
+    return path.as_posix()
+
+
+def normalize_path_string(value: str) -> str:
+    """Canonicalize a possibly OS-mismatched path string to POSIX form.
+
+    Defensive counterpart to :func:`to_storage_string`, for reading back a
+    ``Repository.local_path`` written before this normalization existed (or
+    by a process on a different OS) — a literal backslash in a path string
+    is not a separator on Linux, so an un-normalized value silently fails to
+    resolve. Safe to call on an already-POSIX string (a no-op).
+
+    Args:
+        value: A stored path string, in either separator convention.
+
+    Returns:
+        The same path with every backslash rewritten to a forward slash.
+    """
+    return value.replace("\\", "/")
+
+
+def local_clone_root(local_path: str) -> Path:
+    """Build the repository module's own filesystem ``Path`` for a stored ``local_path``.
+
+    Normalizes separators first (see :func:`normalize_path_string`) so the
+    clone/remove/measure operations below resolve correctly even against a
+    ``local_path`` persisted before normalization existed.
+
+    Args:
+        local_path: The repository's stored ``local_path``.
+
+    Returns:
+        A ``Path`` pointing at the (possibly nonexistent) clone directory.
+    """
+    return Path(normalize_path_string(local_path))
+
+
+def resolve_repository_file_path(local_path: str, relative_path: str) -> Optional[Path]:
+    """Safely resolve a repository-relative file path to its on-disk location.
+
+    Centralizes the one piece of logic every module that re-reads a
+    repository's source text (Ingestion's parsing/call-graph passes,
+    Knowledge's embedding pass, Retrieval's reranker) needs: joining the
+    repository's stored clone directory with a stored relative path.
+    Normalizes both sides to POSIX separators first (see
+    :func:`normalize_path_string`) so a repository indexed before that
+    normalization existed — or on a different OS — still resolves
+    correctly, and refuses to resolve outside the repository root.
+
+    Args:
+        local_path: The repository's stored ``local_path`` (clone root).
+        relative_path: A repository-relative file path, e.g. a
+            ``File.path`` or a retrieval ``Candidate.file_path``.
+
+    Returns:
+        The resolved absolute path, or ``None`` if ``local_path`` is empty,
+        ``relative_path`` is absolute/drive-rooted, or the resolved path
+        would escape the repository root (path traversal).
+    """
+    if not local_path or not relative_path:
+        return None
+    normalized_relative = normalize_path_string(relative_path)
+    # Reject anything that would hijack the join instead of extending it: a
+    # POSIX-absolute path (leading "/") replaces the root entirely when
+    # joined via ``Path.__truediv__``, and a Windows drive-letter path
+    # ("C:/...") is absolute on Windows even though ``PurePosixPath`` does
+    # not consider it so.
+    if normalized_relative.startswith("/") or re.match(r"^[A-Za-z]:", normalized_relative):
+        return None
+    if ".." in PurePosixPath(normalized_relative).parts:
+        return None
+    root = Path(normalize_path_string(local_path)).resolve()
+    candidate = (root / normalized_relative).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        return None
+    return candidate
 
 
 def local_clone_exists(local_path: Path) -> bool:

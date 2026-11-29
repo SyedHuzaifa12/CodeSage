@@ -34,6 +34,7 @@ from app.knowledge.service import KnowledgeService
 from app.models.file import File
 from app.models.repository import Repository
 from app.repository import repository as repository_db
+from app.repository.utils import resolve_repository_file_path
 
 logger = logging.getLogger("codesage.ingestion.parsing_service")
 
@@ -155,7 +156,11 @@ class ParsingService:
         Raises:
             OSError: If the file cannot be read from disk.
         """
-        absolute_path = Path(repository.local_path) / file_row.path
+        absolute_path = resolve_repository_file_path(repository.local_path, file_row.path)
+        if absolute_path is None:
+            raise OSError(
+                f"'{file_row.path}' does not resolve inside repository {repository.id}'s local clone"
+            )
         source_bytes = absolute_path.read_bytes()
         # Marking the already-tracked `file_row` dirty is enough — no
         # explicit flush/refresh round trip is needed here (previously a

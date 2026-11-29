@@ -12,10 +12,11 @@ from __future__ import annotations
 import uuid
 from typing import Optional
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import case, func, literal_column, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.file import File
+from app.models.knowledge_chunk import KnowledgeChunk
 from app.models.relationship import Relationship
 from app.models.symbol import Symbol
 
@@ -96,6 +97,94 @@ async def search_files_by_token(
     )
     result = await session.execute(stmt)
     return [(row[0], float(row[1])) for row in result.all()]
+
+
+async def search_chunk_content_by_query(
+    session: AsyncSession, repository_id: uuid.UUID, tokens: list[str], limit: int
+) -> list[tuple[KnowledgeChunk, str, float]]:
+    """Full-text match a query against persisted chunk source text (ADR-032, amended by ADR-034).
+
+    Closes the documented gap in ``search_symbols_by_token``/
+    ``search_files_by_token`` (ADR-017/ADR-003): those only ever see
+    symbol/file *names*, never a chunk's actual body, so a literal
+    string, an error message, an API route, an env var name, or an
+    identifier used only inside a function (never in its own
+    symbol/file name) was invisible to lexical search entirely. Uses the
+    generated ``content_tsv`` column + GIN index added by migration
+    ``c3f8a2d1e5b9`` (``to_tsvector('simple', content)`` — the ``simple``
+    configuration deliberately does no English stemming/stopwording,
+    which would otherwise mangle identifiers).
+
+    ADR-034: ``tokens`` are OR-combined (one ``plainto_tsquery`` per
+    token, joined with tsquery's ``||`` operator), not ANDed as one
+    ``plainto_tsquery`` over the whole raw question. The original
+    ADR-032 implementation passed the entire natural-language question
+    to a single ``plainto_tsquery``, which ANDs every lexeme — for a
+    ~20-word question this requires all ~20 words to be literally
+    present in one chunk, which is close to impossible for real
+    questions ("What exact error message does the signup route throw
+    when a user tries to register with an email that's already in
+    use?" — live-confirmed via direct SQL trace in
+    ``docs/ASKAI_ACCURACY_EVALUATION.md`` to return **zero rows** even
+    though the exact answer chunk is indexed). OR-combining the
+    *already stopword-filtered* content tokens (see
+    ``QueryAnalysis.content_tokens``) means a chunk only has to contain
+    *some* of the meaningful words to match at all, and
+    ``ts_rank``'s own term-frequency/coverage weighting (not proximity —
+    this is ``ts_rank``, not ``ts_rank_cd``) naturally still ranks a
+    chunk that matches *more* of the query's tokens higher than one that
+    matches only one — so an exact multi-word literal (an error message,
+    a route, a rare identifier) that shares all its words with the query
+    still surfaces at the top, it just no longer requires a literal
+    all-stopwords-included substring match to be found at all.
+
+    Args:
+        session: The active database session.
+        repository_id: The owning repository's UUID (isolation boundary).
+        tokens: Pre-tokenized, stopword-filtered query words (see
+            ``app.retrieval.utils.QueryAnalysis.content_tokens``) — never
+            the raw query string; the caller is responsible for
+            tokenization/stopword-filtering so this layer stays a pure
+            data-access query.
+        limit: Maximum rows to return.
+
+    Returns:
+        ``(chunk, file_path, score)`` tuples, ordered by
+        ``ts_rank`` descending. A chunk with no persisted ``content``
+        (not yet backfilled, or excluded by the content-size cap) never
+        matches — ``content_tsv`` is generated from ``coalesce(content, '')``,
+        which produces an empty, unmatchable tsvector for it. Returns an
+        empty list if ``tokens`` is empty (nothing to search for).
+    """
+    if not tokens:
+        return []
+
+    per_token_queries = [func.plainto_tsquery("simple", token) for token in tokens]
+    ts_query = per_token_queries[0]
+    for query in per_token_queries[1:]:
+        ts_query = ts_query.op("||")(query)
+
+    content_tsv = literal_column("content_tsv")
+    # Normalization flag 32 rescales as rank/(rank+1), bounding the score to
+    # [0, 1) — comparable in scale to pg_trgm's 0..1 similarity() used by the
+    # other lexical queries above, since both feed the same
+    # ``source_scores["lexical"]`` slot in fusion (``fuse_and_rank`` applies
+    # one shared ``weight_lexical`` to whichever lexical query matched).
+    rank = func.ts_rank(content_tsv, ts_query, 32)
+
+    stmt = (
+        select(KnowledgeChunk, File.path, rank.label("score"))
+        .join(File, File.id == KnowledgeChunk.file_id)
+        .where(
+            KnowledgeChunk.repository_id == repository_id,
+            KnowledgeChunk.content.is_not(None),
+            content_tsv.op("@@")(ts_query),
+        )
+        .order_by(rank.desc())
+        .limit(limit)
+    )
+    result = await session.execute(stmt)
+    return [(row[0], row[1], float(row[2])) for row in result.all()]
 
 
 async def get_symbols_by_qualified_names(

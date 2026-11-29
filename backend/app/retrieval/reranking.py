@@ -18,11 +18,11 @@ from __future__ import annotations
 import logging
 import time
 from functools import lru_cache
-from pathlib import Path
 from typing import Protocol
 
 from app.core.config import RetrievalSettings, get_settings
 from app.models.repository import Repository
+from app.repository.utils import resolve_repository_file_path
 from app.retrieval.candidates import Candidate
 
 logger = logging.getLogger("codesage.retrieval.reranking")
@@ -123,8 +123,10 @@ def read_candidate_text(repository: Repository, candidate: Candidate, max_chars:
     """
     if candidate.start_line is None or candidate.end_line is None:
         return None
+    absolute_path = resolve_repository_file_path(repository.local_path, candidate.file_path)
+    if absolute_path is None:
+        return None
     try:
-        absolute_path = Path(repository.local_path) / candidate.file_path
         lines = absolute_path.read_text(encoding="utf-8").splitlines()
         text = "\n".join(lines[candidate.start_line - 1 : candidate.end_line])
         return text[:max_chars] if text.strip() else None

@@ -127,8 +127,12 @@ class TestLexicalCandidates:
         async def fake_search_files(session, repository_id, token, limit, min_similarity):
             return [(SimpleNamespace(id=uuid.uuid4(), path="app/auth_config.py", language="Python"), 0.6)]
 
+        async def fake_search_chunks(session, repository_id, query_text, limit):
+            return []
+
         monkeypatch.setattr(lexical, "search_symbols_by_token", fake_search_symbols)
         monkeypatch.setattr(lexical, "search_files_by_token", fake_search_files)
+        monkeypatch.setattr(lexical, "search_chunk_content_by_query", fake_search_chunks)
 
         analysis = analyze_query("AuthService")
         candidates = await lexical.get_lexical_candidates(
@@ -138,6 +142,61 @@ class TestLexicalCandidates:
         symbol_candidate = next(c for c in candidates if c.symbol_id is not None)
         assert symbol_candidate.source_scores["lexical"] == 1.0
         assert symbol_candidate.qualified_name == "app.auth.AuthService"
+
+
+class TestChunkContentCandidates:
+    """ADR-032: candidate shaping for the new chunk-content full-text query."""
+
+    def _make_chunk(self, *, file_id=None, symbol_id=None, start_line=10, end_line=14):
+        return SimpleNamespace(
+            id=uuid.uuid4(), file_id=file_id or uuid.uuid4(), symbol_id=symbol_id,
+            start_line=start_line, end_line=end_line, language="Python",
+        )
+
+    async def test_no_identifier_tokens_skips_chunk_content_query(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        called = False
+
+        async def fail_if_called(*args, **kwargs):
+            nonlocal called
+            called = True
+
+        monkeypatch.setattr(lexical, "search_symbols_by_token", _empty_async)
+        monkeypatch.setattr(lexical, "search_files_by_token", _empty_async)
+        monkeypatch.setattr(lexical, "search_chunk_content_by_query", fail_if_called)
+
+        analysis = analyze_query("where is the implementation")  # all stopwords, no tokens
+        candidates = await lexical.get_lexical_candidates(
+            session=None, repository_id=REPO, analysis=analysis, limit=10, min_similarity=0.2
+        )
+        assert candidates == []
+        assert called is False
+
+    async def test_chunk_content_hit_becomes_a_candidate(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        chunk = self._make_chunk()
+
+        async def fake_search_chunks(session, repository_id, query_text, limit):
+            assert repository_id == REPO
+            return [(chunk, "app/service.py", 0.42)]
+
+        monkeypatch.setattr(lexical, "search_symbols_by_token", _empty_async)
+        monkeypatch.setattr(lexical, "search_files_by_token", _empty_async)
+        monkeypatch.setattr(lexical, "search_chunk_content_by_query", fake_search_chunks)
+
+        analysis = analyze_query("DATABASE_URL environment variable missing")
+        candidates = await lexical.get_lexical_candidates(
+            session=None, repository_id=REPO, analysis=analysis, limit=10, min_similarity=0.2
+        )
+        assert len(candidates) == 1
+        candidate = candidates[0]
+        assert candidate.chunk_id == chunk.id
+        assert candidate.file_path == "app/service.py"
+        assert candidate.source_scores["lexical"] == 0.42
+        assert candidate.dedup_key == f"chunk:{chunk.id}"
+        assert candidate.start_line == 10 and candidate.end_line == 14
+
+
+async def _empty_async(*args, **kwargs):
+    return []
 
 
 class TestStructuralCandidates:

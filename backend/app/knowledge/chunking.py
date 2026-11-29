@@ -66,47 +66,79 @@ def chunk_file(source_text: str, symbols: list["Symbol"]) -> list[DraftChunk]:
 def _chunk_by_symbols(lines: list[str], top_level: list["Symbol"]) -> list[DraftChunk]:
     """Build one chunk per top-level symbol, splitting oversized ones.
 
+    ADR-033: this also emits a ``fallback`` chunk for any line range NOT
+    covered by a top-level symbol — not just the leading lines before
+    the first one. Top-level symbols only cover *declarations*
+    (functions, classes, consts, etc.); a bare module-level expression
+    statement (e.g. Express-style ``router.post(path, mw, handler)``,
+    where ``handler`` is an inline arrow function passed as a call
+    argument, never its own declared symbol) produces no top-level
+    symbol at all. Before this fix, every line after the last top-level
+    symbol's ``end_line`` — and any gap between two symbols — was
+    silently dropped: never chunked, never embedded, never lexically
+    indexed, regardless of how much real logic it contained. Live-
+    confirmed on ``nodejs-microservices-example``: every
+    ``auth|orders|tickets|payments/src/routes/*.ts`` file chunked to
+    only "imports" + "``const router = express.Router();``", with the
+    entire route-handler body (validation, business logic, thrown
+    errors) never becoming a chunk — not a ranking/retrieval problem,
+    the content was simply never indexed.
+
     Args:
         lines: The file's source, split into lines.
         top_level: Top-level symbols, already sorted by ``start_line``.
 
     Returns:
-        Ordered draft chunks.
+        Ordered draft chunks covering the *entire* file, not just the
+        spans top-level symbols happen to declare.
     """
     chunks: list[DraftChunk] = []
     index = 0
+    total_lines = len(lines)
+    # 1-indexed, inclusive: the next line not yet covered by any chunk.
+    cursor = 1
 
-    first_start = top_level[0].start_line
-    leading = "\n".join(lines[: first_start - 1]).strip()
-    if leading:
-        chunks.append(
-            DraftChunk(text=leading, chunk_index=index, chunk_type="fallback", start_line=1, end_line=first_start - 1)
-        )
-        index += 1
+    def _emit_gap(start: int, end: int) -> None:
+        nonlocal index
+        if start > end:
+            return
+        text = "\n".join(lines[start - 1 : end]).strip()
+        if text:
+            chunks.append(DraftChunk(text=text, chunk_index=index, chunk_type="fallback", start_line=start, end_line=end))
+            index += 1
 
     for symbol in top_level:
         start, end = symbol.start_line, symbol.end_line
-        text = "\n".join(lines[start - 1 : end])
-        if not text.strip():
-            continue
-        if len(text) <= MAX_CHUNK_CHARS:
-            chunks.append(
-                DraftChunk(
-                    text=text, chunk_index=index, chunk_type="symbol",
-                    start_line=start, end_line=end, symbol_id=str(symbol.id),
-                )
-            )
-            index += 1
-            continue
+        if start > cursor:
+            _emit_gap(cursor, start - 1)
 
-        for sub_start, sub_end, sub_text in _split_oversized(lines, start, end):
-            chunks.append(
-                DraftChunk(
-                    text=sub_text, chunk_index=index, chunk_type="symbol_split",
-                    start_line=sub_start, end_line=sub_end, symbol_id=str(symbol.id),
+        text = "\n".join(lines[start - 1 : end])
+        if text.strip():
+            if len(text) <= MAX_CHUNK_CHARS:
+                chunks.append(
+                    DraftChunk(
+                        text=text, chunk_index=index, chunk_type="symbol",
+                        start_line=start, end_line=end, symbol_id=str(symbol.id),
+                    )
                 )
-            )
-            index += 1
+                index += 1
+            else:
+                for sub_start, sub_end, sub_text in _split_oversized(lines, start, end):
+                    chunks.append(
+                        DraftChunk(
+                            text=sub_text, chunk_index=index, chunk_type="symbol_split",
+                            start_line=sub_start, end_line=sub_end, symbol_id=str(symbol.id),
+                        )
+                    )
+                    index += 1
+
+        # A symbol's own span may itself overlap/precede the running
+        # cursor (observed with some parsers' decorator/annotation
+        # handling) — never move the cursor backwards.
+        cursor = max(cursor, end + 1)
+
+    if cursor <= total_lines:
+        _emit_gap(cursor, total_lines)
 
     return chunks
 

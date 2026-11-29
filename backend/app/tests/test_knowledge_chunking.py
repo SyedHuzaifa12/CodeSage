@@ -99,6 +99,56 @@ class TestSymbolAwareChunking:
 
         assert chunks == []
 
+    def test_trailing_content_after_last_symbol_becomes_a_fallback_chunk(self) -> None:
+        """ADR-033 regression: content after the LAST top-level symbol must never be dropped.
+
+        Reproduces the live-confirmed bug: an Express-style route file where
+        ``const router = express.Router();`` is the only top-level symbol
+        Tree-sitter emits, and the entire ``router.post(path, mw, handler)``
+        call — including the inline handler's full body — is a bare
+        module-level expression statement with no symbol of its own. Before
+        this fix, every line after the declared symbol's ``end_line`` was
+        silently never chunked.
+        """
+        lines = [
+            "const router = express.Router();",  # symbol, line 1
+            "",
+            "router.post('/signup', async (req, res) => {",
+            "  const existingUser = await User.findOne({ email });",
+            "  if (existingUser) {",
+            "    throw new BadRequestError('Email in use');",
+            "  }",
+            "});",
+        ]
+        source = "\n".join(lines)
+        router_symbol = make_symbol(start_line=1, end_line=1)
+
+        chunks = chunk_file(source, [router_symbol])
+
+        symbol_chunks = [c for c in chunks if c.chunk_type == "symbol"]
+        trailing_chunks = [c for c in chunks if c.chunk_type == "fallback" and c.start_line > 1]
+        assert len(symbol_chunks) == 1
+        assert len(trailing_chunks) == 1
+        assert trailing_chunks[0].start_line == 2
+        assert trailing_chunks[0].end_line == len(lines)
+        assert "Email in use" in trailing_chunks[0].text
+        # Every line in the file is covered by some chunk.
+        covered = {ln for c in chunks for ln in range(c.start_line, c.end_line + 1)}
+        assert covered == set(range(1, len(lines) + 1))
+
+    def test_gap_between_two_symbols_becomes_a_fallback_chunk(self) -> None:
+        source = "\n".join(f"line{i}" for i in range(1, 21))
+        first_symbol = make_symbol(start_line=1, end_line=5)
+        second_symbol = make_symbol(start_line=15, end_line=20)
+
+        chunks = chunk_file(source, [first_symbol, second_symbol])
+
+        gap_chunks = [c for c in chunks if c.chunk_type == "fallback" and c.start_line == 6]
+        assert len(gap_chunks) == 1
+        assert gap_chunks[0].end_line == 14
+        covered = {ln for c in chunks for ln in range(c.start_line, c.end_line + 1)}
+        assert covered == set(range(1, 21))
+
 
 class TestFallbackChunking:
     def test_file_with_no_symbols_uses_fixed_size_windows(self) -> None:

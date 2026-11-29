@@ -36,3 +36,46 @@ describe("normalizeAnswer", () => {
     expect(normalizeAnswer("See【 README.md, lines\u202f115\u2011122】.")).toBe("See (README.md, lines 115-122).");
   });
 });
+
+describe("parseAnswer - fenced code blocks (ASKAI_RESPONSE_UX_AUDIT S2)", () => {
+  it("keeps a fenced code block as its own block, verbatim, instead of smushing it into a paragraph", () => {
+    const text = [
+      "Before the call:",
+      "",
+      "```python",
+      "if not is_valid:",
+      "    return f\"error: {error}\"",
+      "```",
+      "",
+      "After the call.",
+    ].join("\n");
+    const blocks = parseAnswer(text, []);
+    expect(blocks.map((b) => b.kind)).toEqual(["p", "code", "p"]);
+    const code = blocks[1];
+    expect(code.kind === "code" && code.lang).toBe("python");
+    expect(code.kind === "code" && code.code).toBe("if not is_valid:\n    return f\"error: {error}\"");
+  });
+
+  it("preserves indentation and does not route code lines through citation linking", () => {
+    const [code] = parseAnswer("```\nline one\n    line two\n```", evidence);
+    expect(code.kind === "code" && code.code).toBe("line one\n    line two");
+  });
+
+  it("supports no language tag", () => {
+    const [, code] = parseAnswer("text\n\n```\nraw\n```", []);
+    expect(code.kind === "code" && code.lang).toBe("");
+  });
+
+  it("still renders an unterminated fence (e.g. a truncated/streaming answer) rather than dropping it", () => {
+    const blocks = parseAnswer("```python\nx = 1", []);
+    expect(blocks.map((b) => b.kind)).toEqual(["code"]);
+    expect(blocks[0].kind === "code" && blocks[0].code).toBe("x = 1");
+  });
+});
+
+describe("plainText - fenced code blocks", () => {
+  it("strips fence markers but keeps the code content and newlines", () => {
+    const out = plainText("See:\n\n```python\nif x:\n    y()\n```\n\nDone.");
+    expect(out).toBe("See:\n\nif x:\n    y()\n\nDone.");
+  });
+});

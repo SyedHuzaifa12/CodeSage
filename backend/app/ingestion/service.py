@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from pathlib import Path
 
 from fastapi import Depends
 from sqlalchemy import text
@@ -37,6 +36,7 @@ from app.ingestion.exceptions import (
 )
 from app.ingestion.utils import scan_directory
 from app.knowledge import repository as knowledge_db
+from app.repository.utils import local_clone_root
 from app.knowledge.qdrant_store import delete_points_by_repository
 from app.models.file import File
 from app.models.repository import Repository
@@ -108,7 +108,9 @@ class WorkspaceService:
         await ingestion_db.save_workspace(self._session, workspace)
         logger.info("Workspace %s transitioning to SCANNING for repository %s", workspace.id, repository_id)
 
-        local_path = Path(repository.local_path)
+        # ADR-031: normalize in case this row's ``local_path`` predates the
+        # fix (e.g. stored with Windows separators).
+        local_path = local_clone_root(repository.local_path)
         if not local_path.exists():
             workspace.status = "failed"
             workspace.error_message = f"Local clone directory '{local_path}' does not exist."

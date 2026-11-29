@@ -52,6 +52,92 @@ class TestSelectEvidence:
         cfg = Settings().ai
         assert select_evidence([], QueryIntent.GENERAL, cfg) == []
 
+    def test_informativeness_aware_cap_prefers_substantive_chunk_over_boilerplate(self) -> None:
+        """ADR-035 regression, modeled directly on the live Q02 reproduction.
+
+        Rank order: [0] a 1-line near-empty chunk (ranks first on raw
+        score), [1] another 1-line near-empty chunk (ranks second, would
+        have filled the old cap's 2nd slot), [2] the real, substantive,
+        40-line chunk that actually answers the question (ranked third).
+        With an explicit ``max_evidence_per_file=2`` (the pre-ADR-037
+        value), the old hard-rank-order cap kept [0, 1] and dropped [2]
+        entirely. The fix must keep [0] (top match, never demoted) and
+        [2] (the one informative chunk), dropping [1]. Uses an explicit
+        cap override rather than the live default so this test keeps
+        verifying the cap=2 code path regardless of what the
+        default/deployment env var is set to (see ADR-037 / the
+        dedicated cap=3-default test below for the current production
+        behavior).
+        """
+        cfg = Settings().ai.model_copy(update={"max_evidence_per_file": 2})
+        results = [
+            make_evidence(0, "lib/index.js", 0.9, start_line=211, end_line=211),
+            make_evidence(1, "lib/index.js", 0.85, start_line=36, end_line=36),
+            make_evidence(2, "lib/index.js", 0.7, start_line=1, end_line=40),
+        ]
+        selected = select_evidence(results, QueryIntent.GENERAL, cfg)
+        assert len(selected) == 2
+        kept_ranges = [(item.start_line, item.end_line) for item in selected]
+        assert (211, 211) in kept_ranges
+        assert (1, 40) in kept_ranges
+        assert (36, 36) not in kept_ranges
+
+    def test_top_ranked_candidate_is_never_demoted(self) -> None:
+        """Even if every one of a file's candidates is boilerplate-sized, the top match is always kept."""
+        cfg = Settings().ai.model_copy(update={"max_evidence_per_file": 2})
+        results = [
+            make_evidence(0, "routes.ts", 0.9, start_line=4, end_line=4),
+            make_evidence(1, "routes.ts", 0.8, start_line=5, end_line=5),
+            make_evidence(2, "routes.ts", 0.7, start_line=6, end_line=6),
+        ]
+        selected = select_evidence(results, QueryIntent.GENERAL, cfg)
+        assert len(selected) == 2
+        assert selected[0].start_line == 4  # the top-ranked one is always first and always kept
+
+    def test_falls_back_to_rank_order_when_not_enough_informative_candidates(self) -> None:
+        """If a file has only one informative candidate total, the remaining slot still fills from rank order."""
+        cfg = Settings().ai.model_copy(update={"max_evidence_per_file": 2})
+        results = [
+            make_evidence(0, "f.py", 0.9, start_line=1, end_line=1),
+            make_evidence(1, "f.py", 0.8, start_line=2, end_line=40),  # the only informative one
+            make_evidence(2, "f.py", 0.7, start_line=3, end_line=3),
+        ]
+        selected = select_evidence(results, QueryIntent.GENERAL, cfg)
+        assert len(selected) == 2
+        kept_ranges = {(item.start_line, item.end_line) for item in selected}
+        assert (1, 1) in kept_ranges  # top match, always kept
+        assert (2, 40) in kept_ranges  # the one informative candidate
+
+    def test_adr037_default_cap_is_three_and_fixes_uniform_fallback_window_case(self) -> None:
+        """ADR-037 regression: with no explicit override, the code-level default
+
+        (``AISettings.max_evidence_per_file``, independent of any deployment
+        env var) must be 3, and that cap must be sufficient to keep ALL
+        THREE of a uniform-fallback-chunked file's top candidates — exactly
+        the live-reproduced cors ``lib/index.js``/``optionsSuccessStatus``
+        case (docs/ASKAI_ACCURACY_IMPROVEMENTS.md §6.1 / ADR-037), where
+        every candidate from the file has an equally "informative" (or
+        equally boilerplate) line span, so no heuristic can pick between
+        them -- the only fix is room for one more slot.
+        """
+        from app.core.config import AISettings
+
+        assert AISettings.model_fields["max_evidence_per_file"].default == 3
+
+        cfg = AISettings(max_evidence_per_file=3)
+        results = [
+            make_evidence(0, "lib/index.js", 0.4743, start_line=211, end_line=238),
+            make_evidence(1, "lib/index.js", 0.4614, start_line=36, end_line=75),
+            make_evidence(2, "lib/index.js", 0.4589, start_line=1, end_line=40),  # contains optionsSuccessStatus
+            make_evidence(3, "lib/index.js", 0.4556, start_line=176, end_line=215),
+        ]
+        selected = select_evidence(results, QueryIntent.GENERAL, cfg)
+        kept_ranges = {(item.start_line, item.end_line) for item in selected}
+        assert len(selected) == 3
+        assert (211, 238) in kept_ranges  # top match, always kept
+        assert (1, 40) in kept_ranges  # previously dropped under cap=2 -- now kept
+        assert (176, 215) not in kept_ranges  # 4th candidate still correctly excluded
+
 
 class TestBuildContext:
     def test_reads_actual_source_text(self, tmp_path: Path) -> None:

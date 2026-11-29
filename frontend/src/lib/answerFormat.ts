@@ -16,7 +16,13 @@ export type Inline =
   | { kind: "art"; text: string; variant: "path" | "sym" | "plain"; cite: number | null }
   | { kind: "lines"; text: string };
 
-export type Block = { kind: "p"; inlines: Inline[] } | { kind: "ul" | "ol"; items: Inline[][] };
+export type Block =
+  | { kind: "p"; inlines: Inline[] }
+  | { kind: "ul" | "ol"; items: Inline[][] }
+  | { kind: "code"; lang: string; code: string };
+
+// Opens/closes a fenced code block: ```lang (lang optional) on its own line, closed by a bare ``` line.
+const FENCE_RE = /^```(\S*)\s*$/;
 
 const FILE_EXT =
   "py|pyi|js|jsx|mjs|cjs|ts|tsx|java|kt|go|rs|rb|php|c|h|cpp|cc|cs|json|ya?ml|toml|md|mdx|txt|cfg|ini|sql|html?|css|xml|sh";
@@ -90,6 +96,8 @@ export function parseAnswer(text: string, evidence: Citation[]): Block[] {
   const lines = normalizeAnswer(text).split("\n");
   let para: string[] = [];
   let list: { kind: "ul" | "ol"; items: Inline[][] } | null = null;
+  let codeLines: string[] | null = null;
+  let codeLang = "";
   const flushPara = () => {
     if (para.length) blocks.push({ kind: "p", inlines: parseInline(para.join(" "), evidence) });
     para = [];
@@ -98,8 +106,30 @@ export function parseAnswer(text: string, evidence: Citation[]): Block[] {
     if (list) blocks.push(list);
     list = null;
   };
+  const flushCode = () => {
+    if (codeLines !== null) blocks.push({ kind: "code", lang: codeLang, code: codeLines.join("\n") });
+    codeLines = null;
+    codeLang = "";
+  };
   for (const raw of lines) {
+    if (codeLines !== null) {
+      // A bare ``` line (no language tag) closes the block; any other line is code content, kept verbatim.
+      if (/^```\s*$/.test(raw.trim())) {
+        flushCode();
+      } else {
+        codeLines.push(raw.replace(/\r$/, ""));
+      }
+      continue;
+    }
     const line = raw.trim();
+    const fence = line.match(FENCE_RE);
+    if (fence) {
+      flushPara();
+      flushList();
+      codeLines = [];
+      codeLang = fence[1] ?? "";
+      continue;
+    }
     const bullet = line.match(/^[-*•]\s+(.*)$/);
     const numbered = line.match(/^\d+[.)]\s+(.*)$/);
     if (!line) {
@@ -124,10 +154,18 @@ export function parseAnswer(text: string, evidence: Citation[]): Block[] {
   }
   flushPara();
   flushList();
+  flushCode(); // an unterminated fence (truncated/streaming answer) still renders what we have
   return blocks;
 }
 
 /** Strips Markdown syntax for the plain-text progressive reveal. */
 export function plainText(text: string): string {
-  return normalizeAnswer(text).replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1").replace(/^#{1,6}\s+/gm, "");
+  return normalizeAnswer(text)
+    // Fenced code blocks first (before the generic backtick stripper below, which only understands
+    // single-backtick pairs and would otherwise mis-pair a fence's backticks with an unrelated inline-code
+    // backtick elsewhere in the text): drop the ```lang fence markers, keep the code content as-is.
+    .replace(/```[^\n`]*\n?([\s\S]*?)\n?```/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/^#{1,6}\s+/gm, "");
 }

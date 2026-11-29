@@ -1,0 +1,494 @@
+{
+  "description": "AskAI accuracy evaluation benchmark (2026-11-27). Extends docs/ASKAI_ACCURACY_AUDIT.md's 9-question benchmark after ADR-031 (path normalization) and ADR-032 (code-aware lexical retrieval) were merged. Expected evidence is hand-verified against the real indexed repository clones on disk inside the codesage-backend container (data/repositories/<id>/...), not guessed.",
+  "repositories": {
+    "cors": "ae662315-da93-403e-a287-0df2e44e714d",
+    "currentcy_agent": "89ce2e21-a4fc-4a4f-8ee0-53a57c3024fa",
+    "multi_agent_project": "64c26268-ea89-476c-90b9-d437c69436c8",
+    "multi_agent_customer_support": "bd8d1775-7a5b-4778-9f24-c8f0ad4f0755",
+    "nodejs_microservices_example": "6f394c4a-63ac-4b29-a43b-6b5fe5164e8c",
+    "spam_email_filtering": "5fd3919f-2f69-441f-a614-c2e2152ea88c"
+  },
+  "questions": [
+    {
+      "id": "Q01",
+      "category": "overview",
+      "repo": "cors",
+      "query": "What does this repository do?",
+      "expected_evidence": [{"file_path": "lib/index.js", "start_line": 1, "end_line": 238}, {"file_path": "README.md"}],
+      "notes": "Exercises the ADR-031 path fix: this repo was one of the five previously stored with a Windows-style local_path."
+    },
+    {
+      "id": "Q02",
+      "category": "exact_config",
+      "repo": "cors",
+      "query": "What is the default value of optionsSuccessStatus in this CORS middleware's defaults object, and what are the default allowed HTTP methods?",
+      "expected_evidence": [{"file_path": "lib/index.js", "start_line": 8, "end_line": 13}],
+      "notes": "Ground truth: optionsSuccessStatus: 204, methods: 'GET,HEAD,PUT,PATCH,POST,DELETE'."
+    },
+    {
+      "id": "Q03",
+      "category": "negative_control",
+      "repo": "cors",
+      "query": "Does this repository implement a GraphQL API with subscriptions and Redis-backed rate limiting?",
+      "expected_evidence": [],
+      "notes": "Ground truth: no. cors is a single-file Express/Connect CORS middleware; no GraphQL, no Redis anywhere in the repo."
+    },
+    {
+      "id": "Q04",
+      "category": "symbol_lookup",
+      "repo": "cors",
+      "query": "Where is the isOriginAllowed function defined, and what does it do?",
+      "expected_evidence": [{"file_path": "lib/index.js", "start_line": 19, "end_line": 34}],
+      "notes": "Recursively checks array/string/RegExp/boolean forms of the configured allowed origin against the request origin."
+    },
+    {
+      "id": "Q05",
+      "category": "error_message_env_adr032",
+      "repo": "currentcy_agent",
+      "query": "What exact error message is shown to the user when their message to the currency agent is too short or too long?",
+      "expected_evidence": [{"file_path": "currency_agent/guardrails.py", "start_line": 128, "end_line": 137}],
+      "notes": "Literal string 'Message is too short or too long. Please keep it between 3-500 characters.' lives inside validate_input's function body, not in any symbol/file name -- a genuine ADR-032 lexical-search test (the pre-ADR-032 pg_trgm-on-names-only lexical path could never find this)."
+    },
+    {
+      "id": "Q06",
+      "category": "exact_config",
+      "repo": "currentcy_agent",
+      "query": "What LLM model does the GuardedAgent use?",
+      "expected_evidence": [{"file_path": "currency_agent/agent.py", "start_line": 36, "end_line": 38}],
+      "notes": "Ground truth: model=\"gemini-2.5-flash\"."
+    },
+    {
+      "id": "Q07",
+      "category": "feature_workflow_multi_evidence",
+      "repo": "currentcy_agent",
+      "query": "Walk me through everything that happens, step by step, when a user sends a message to the currency agent, from receiving the message to returning a response.",
+      "expected_evidence": [
+        {"file_path": "currency_agent/agent.py", "start_line": 51, "end_line": 83},
+        {"file_path": "currency_agent/guardrails.py", "start_line": 128, "end_line": 147},
+        {"file_path": "currency_agent/guardrails.py", "start_line": 150, "end_line": 165}
+      ],
+      "notes": "Requires synthesizing GuardedAgent.run() (agent.py) with both validate_input and validate_output (guardrails.py) -- genuinely needs >1 file/chunk to answer fully."
+    },
+    {
+      "id": "Q08",
+      "category": "exact_config",
+      "repo": "currentcy_agent",
+      "query": "What is the minimum and maximum allowed message length enforced by check_message_length?",
+      "expected_evidence": [{"file_path": "currency_agent/guardrails.py", "start_line": 37, "end_line": 52}],
+      "notes": "Ground truth: < 3 chars rejected, > 500 chars rejected."
+    },
+    {
+      "id": "Q09",
+      "category": "negative_control",
+      "repo": "currentcy_agent",
+      "query": "Does this currency agent expose a REST API endpoint for batch currency conversion of multiple amounts at once?",
+      "expected_evidence": [],
+      "notes": "Ground truth: no. The agent is a single-message GuardedAgent.run() wrapper around an ADK LlmAgent + MCP tool; no batch/bulk endpoint exists anywhere in the repo."
+    },
+    {
+      "id": "Q10a",
+      "category": "multi_turn",
+      "repo": "currentcy_agent",
+      "query": "What guardrail checks does this agent apply to the LLM's output before showing it to the user?",
+      "expected_evidence": [{"file_path": "currency_agent/guardrails.py", "start_line": 105, "end_line": 165}],
+      "notes": "Turn 1 of a multi-turn pair. Ground truth: check_response_safety (blocks harmful words) and check_hallucination (warns on unrecognized currency codes), via validate_output."
+    },
+    {
+      "id": "Q10b",
+      "category": "multi_turn",
+      "repo": "currentcy_agent",
+      "query": "And what about to the input, before it reaches the LLM?",
+      "expected_evidence": [{"file_path": "currency_agent/guardrails.py", "start_line": 12, "end_line": 76}, {"file_path": "currency_agent/guardrails.py", "start_line": 128, "end_line": 147}],
+      "depends_on": "Q10a",
+      "notes": "Turn 2. 'And what about to the input' has no antecedent without Q10a's answer establishing 'guardrail checks ... to the LLM's [output]'. Ground truth: check_message_length, check_prompt_injection, check_currency_relevance, via validate_input."
+    },
+    {
+      "id": "Q11",
+      "category": "overview",
+      "repo": "multi_agent_project",
+      "query": "What does this repository do?",
+      "expected_evidence": [{"file_path": "agent.py"}, {"file_path": "README.md"}],
+      "notes": "Root LangGraph/ADK-style academic research agent delegating to two sub-agents."
+    },
+    {
+      "id": "Q12",
+      "category": "symbol_lookup",
+      "repo": "multi_agent_project",
+      "query": "Is there a function or class that searches academic papers? Where is it defined?",
+      "expected_evidence": [{"file_path": "sub_agents/academic_websearch/agent.py", "start_line": 1, "end_line": 20}],
+      "notes": "Repeats the prior audit's question #4 verbatim to directly check for regression/consistency across the two merged fixes."
+    },
+    {
+      "id": "Q13",
+      "category": "error_message_env_adr032",
+      "repo": "multi_agent_project",
+      "query": "What environment variable does this project require to be set, and where is it referenced?",
+      "expected_evidence": [{"file_path": ".env.example"}],
+      "notes": "Ground truth: GEMINI_API_KEY."
+    },
+    {
+      "id": "Q14",
+      "category": "negative_control",
+      "repo": "multi_agent_project",
+      "query": "Does this repository implement a GraphQL API with subscriptions and Redis-backed rate limiting?",
+      "expected_evidence": [],
+      "notes": "Ground truth: no. Repeats the prior audit's negative-control question verbatim on the same repo for direct comparison."
+    },
+    {
+      "id": "Q15",
+      "category": "architecture",
+      "repo": "multi_agent_customer_support",
+      "query": "What are the architecture layers of this system, and what does the service layer handle?",
+      "expected_evidence": [{"file_path": "ARCHITECTURE.md", "start_line": 1, "end_line": 40}],
+      "notes": "Ground truth: Agent layer (CrewAI: Support/Technical/Escalation/QA agents), Service layer (SupportService, TicketService, ConversationService), API layer (FastAPI), Data layer."
+    },
+    {
+      "id": "Q16",
+      "category": "cross_file_dependency",
+      "repo": "multi_agent_customer_support",
+      "query": "When SupportService.handle_customer_message processes an incoming customer message, which other services and classes does it call, and in what order?",
+      "expected_evidence": [
+        {"file_path": "backend/services/support_service.py", "start_line": 22, "end_line": 104},
+        {"file_path": "backend/agents/crew_manager.py", "start_line": 16, "end_line": 45}
+      ],
+      "notes": "Ground truth order: ConversationService.get_conversation/get_conversation_by_ticket/create_conversation -> ConversationService.add_message (user) -> self._build_context (calls ConversationService.get_messages + TicketService.get_ticket) -> CrewManager.process_inquiry -> ConversationService.add_message (assistant) -> TicketService.update_ticket (if ticket_id and still open). Genuinely spans 2+ files."
+    },
+    {
+      "id": "Q17",
+      "category": "error_message_env_adr032",
+      "repo": "multi_agent_customer_support",
+      "query": "What HTTP method and exact path handles creating a new support ticket?",
+      "expected_evidence": [{"file_path": "backend/api/main.py", "start_line": 122, "end_line": 123}],
+      "notes": "Ground truth: POST /api/tickets."
+    },
+    {
+      "id": "Q18",
+      "category": "error_message_env_adr032",
+      "repo": "multi_agent_customer_support",
+      "query": "What environment variable holds the Gemini API key for this project, and what model value is shown as an example?",
+      "expected_evidence": [{"file_path": ".env.example", "start_line": 1, "end_line": 6}],
+      "notes": "Ground truth: GEMINI_API_KEY, MODEL=gemini-3-flash-preview."
+    },
+    {
+      "id": "Q19",
+      "category": "exact_config",
+      "repo": "multi_agent_customer_support",
+      "query": "What parameters does CrewManager.__init__ take, and what are their default values?",
+      "expected_evidence": [{"file_path": "backend/agents/crew_manager.py", "start_line": 27, "end_line": 36}],
+      "notes": "Ground truth: model_name: str = \"gpt-4\", use_qa: bool = True."
+    },
+    {
+      "id": "Q20",
+      "category": "cross_file_dependency",
+      "repo": "multi_agent_customer_support",
+      "query": "Under what conditions does an existing ticket's status get changed when a customer sends a follow-up message, and what does it change to?",
+      "expected_evidence": [
+        {"file_path": "backend/services/support_service.py", "start_line": 89, "end_line": 97},
+        {"file_path": "backend/services/ticket_service.py", "start_line": 52, "end_line": 76},
+        {"file_path": "backend/models/ticket.py", "start_line": 17, "end_line": 23}
+      ],
+      "notes": "Ground truth: only if ticket_id is provided and the ticket's current status is 'open', SupportService calls TicketService.update_ticket(..., TicketUpdate(status=IN_PROGRESS)). Three-file synthesis required for full correctness."
+    },
+    {
+      "id": "Q21",
+      "category": "negative_control",
+      "repo": "multi_agent_customer_support",
+      "query": "Does this project use Kafka or NATS for event streaming between its agents?",
+      "expected_evidence": [],
+      "notes": "Ground truth: no. This repo calls CrewAI agents synchronously in-process; no message broker anywhere in the repo (contrast with nodejs-microservices-example, which genuinely does use NATS)."
+    },
+    {
+      "id": "Q22a",
+      "category": "multi_turn",
+      "repo": "multi_agent_customer_support",
+      "query": "What does the TicketService class do?",
+      "expected_evidence": [{"file_path": "backend/services/ticket_service.py", "start_line": 13, "end_line": 32}],
+      "notes": "Turn 1. Ground truth: static-method CRUD service for tickets (create/get/get by customer/get all/update/delete)."
+    },
+    {
+      "id": "Q22b",
+      "category": "multi_turn",
+      "repo": "multi_agent_customer_support",
+      "query": "Which of its methods would I call to mark one as resolved, and what does calling it actually do?",
+      "expected_evidence": [{"file_path": "backend/services/ticket_service.py", "start_line": 52, "end_line": 76}],
+      "depends_on": "Q22a",
+      "notes": "Turn 2. 'its'/'one' both refer back to TicketService/a ticket from Q22a. Ground truth: update_ticket(db, ticket_id, TicketUpdate(status=TicketStatus.RESOLVED)); it also stamps resolved_at=datetime.utcnow()."
+    },
+    {
+      "id": "Q23",
+      "category": "overview",
+      "repo": "nodejs_microservices_example",
+      "query": "What does this repository do?",
+      "expected_evidence": [{"file_path": "auth/src/index.ts"}, {"file_path": "tickets/src/index.ts"}, {"file_path": "orders/src/index.ts"}],
+      "notes": "A ticket-reselling microservices system (auth, tickets, orders, payments, expiration services, NATS event bus, Next.js client)."
+    },
+    {
+      "id": "Q24",
+      "category": "error_message_env_adr032",
+      "repo": "nodejs_microservices_example",
+      "query": "What exact error message does the signup route throw when a user tries to register with an email that's already in use?",
+      "expected_evidence": [{"file_path": "auth/src/routes/signup.ts", "start_line": 23, "end_line": 27}],
+      "notes": "Literal string 'Email in use' passed to BadRequestError -- appears nowhere in a symbol or file name, only inside the route handler body. Core ADR-032 test case."
+    },
+    {
+      "id": "Q25",
+      "category": "error_message_env_adr032",
+      "repo": "nodejs_microservices_example",
+      "query": "What environment variables does the auth service require at startup, and what happens if one of them is missing?",
+      "expected_evidence": [{"file_path": "auth/src/index.ts", "start_line": 5, "end_line": 17}],
+      "notes": "Ground truth: JWT_KEY and MONGO_URI; each missing one throws an Error and the process never reaches mongoose.connect."
+    },
+    {
+      "id": "Q26",
+      "category": "error_message_env_adr032",
+      "repo": "nodejs_microservices_example",
+      "query": "What is the exact route and HTTP method a logged-in user calls to get their own current-user info?",
+      "expected_evidence": [{"file_path": "auth/src/routes/current-user.ts", "start_line": 1, "end_line": 8}],
+      "notes": "Ground truth: GET /api/users/currentuser."
+    },
+    {
+      "id": "Q27",
+      "category": "exact_config",
+      "repo": "nodejs_microservices_example",
+      "query": "What password length is enforced when a user signs up?",
+      "expected_evidence": [{"file_path": "auth/src/routes/signup.ts", "start_line": 13, "end_line": 17}],
+      "notes": "Ground truth: between 4 and 20 characters (express-validator isLength({min:4, max:20}))."
+    },
+    {
+      "id": "Q28",
+      "category": "architecture",
+      "repo": "nodejs_microservices_example",
+      "query": "How do the orders and expiration services communicate when an order is created, and what does the expiration service do with that event?",
+      "expected_evidence": [
+        {"file_path": "orders/src/events/publishers/order-created-publisher.ts", "start_line": 1, "end_line": 5},
+        {"file_path": "expiration/src/events/listeners/order-created-listener.ts", "start_line": 1, "end_line": 24}
+      ],
+      "notes": "Ground truth: orders publishes an OrderCreatedEvent over NATS; expiration's OrderCreatedListener computes the delay until expiresAt and schedules a delayed job on expirationQueue (Bull/Redis), then acks. Cross-service, event-driven architecture question -- genuinely spans 2 independently-deployed services."
+    },
+    {
+      "id": "Q29",
+      "category": "negative_control",
+      "repo": "nodejs_microservices_example",
+      "query": "Does this microservices system expose its API layer over GraphQL?",
+      "expected_evidence": [],
+      "notes": "Ground truth: no. All services use plain Express/REST routes; no GraphQL schema or resolver anywhere in the repo."
+    },
+    {
+      "id": "Q30",
+      "category": "overview",
+      "repo": "spam_email_filtering",
+      "query": "What does this repository do?",
+      "expected_evidence": [{"file_path": "app.py", "start_line": 1, "end_line": 22}],
+      "notes": "Control repo from the prior audit (unaffected path bug); re-tested here to confirm no regression."
+    },
+    {
+      "id": "Q31",
+      "category": "exact_config",
+      "repo": "spam_email_filtering",
+      "query": "What two files does app.py load at startup, and what is each one used for?",
+      "expected_evidence": [{"file_path": "app.py", "start_line": 1, "end_line": 6}],
+      "notes": "Ground truth: spam.pkl (the trained classifier model) and vectorizer.pkl (the CountVectorizer used to transform input text before prediction)."
+    },
+    {
+      "id": "Q32",
+      "category": "negative_control",
+      "repo": "spam_email_filtering",
+      "query": "Does this project implement a REST API with JWT-based authentication?",
+      "expected_evidence": [],
+      "notes": "Ground truth: no. It is a single-file Streamlit UI app with no API layer or auth of any kind."
+    },
+    {
+      "id": "Q33",
+      "category": "caching",
+      "repo": "cors",
+      "query": "What does this repository do?",
+      "expected_evidence": [{"file_path": "lib/index.js", "start_line": 1, "end_line": 238}],
+      "notes": "Re-asks Q01 verbatim against the same repo via the real AIOrchestratorService.ask() twice, back to back, to observe cache_hit=false then cache_hit=true and confirm the cached answer is unchanged."
+    },
+    {
+      "id": "Q34",
+      "category": "caching_isolation",
+      "repo": "spam_email_filtering",
+      "query": "What does this repository do?",
+      "expected_evidence": [{"file_path": "app.py", "start_line": 1, "end_line": 22}],
+      "notes": "Same literal query text as Q01/Q33 (cors) and Q11 (multi agent project) but a third, different repository -- run immediately after Q33's cache-hit call to verify the cache key's repository_id scoping prevents any cross-repository answer leakage."
+    },
+    {
+      "id": "Q35",
+      "category": "natural_language_phrasing",
+      "repo": "nodejs_microservices_example",
+      "query": "If somebody already has an account and tries to sign up again using the same email address, how does the signup route handle that situation and what exactly does it tell them went wrong?",
+      "expected_evidence": [{"file_path": "auth/src/routes/signup.ts", "start_line": 9, "end_line": 50}],
+      "notes": "ADR-033/ADR-034 regression pair with Q24: same ground truth ('Email in use' BadRequestError), deliberately long/naturally-phrased rather than keyword-dense, to stress the OR-combined lexical query fix. Verified live: this file's handler body (lines 9-50) did not exist as a chunk at all before ADR-033's force-rechunk; confirmed present and ranked #1 (lexical+semantic) after both fixes."
+    },
+    {
+      "id": "Q36",
+      "category": "natural_language_phrasing",
+      "repo": "nodejs_microservices_example",
+      "query": "Suppose someone who's already logged in asks the API to tell them who they currently are -- which route handles that, and precisely what does it send back in the response body?",
+      "expected_evidence": [{"file_path": "auth/src/routes/current-user.ts", "start_line": 5, "end_line": 10}],
+      "notes": "Natural-language rephrasing of Q26's route-lookup ground truth (GET /api/users/currentuser, responds {currentUser: req.currentUser || null}). Verified live: before ADR-033 this file chunked only to line 4 (the bare 'const router = ...' declaration); the route registration + handler body (lines 5-10, containing the actual response) was previously unchunked."
+    },
+    {
+      "id": "Q37",
+      "category": "natural_language_phrasing",
+      "repo": "nodejs_microservices_example",
+      "query": "Before this particular microservice will even start accepting traffic, what two pieces of environment configuration does it insist on having set, and what's the exact consequence if just one of them is left unset?",
+      "expected_evidence": [{"file_path": "auth/src/index.ts", "start_line": 5, "end_line": 28}],
+      "notes": "Natural-language rephrasing of Q25. Ground truth: JWT_KEY and MONGO_URI; each missing one throws 'JWT_KEY must be defined' / 'MONGO_URI must be defined' before mongoose.connect is ever reached."
+    },
+    {
+      "id": "Q38",
+      "category": "natural_language_phrasing",
+      "repo": "cors",
+      "query": "If a developer drops this CORS middleware into their Express app with completely default settings and no configuration object at all, what status code will a preflight OPTIONS request get back, and which HTTP verbs are allowed out of the box?",
+      "expected_evidence": [{"file_path": "lib/index.js", "start_line": 1, "end_line": 40}],
+      "notes": "Natural-language rephrasing of Q02 (same ground truth: optionsSuccessStatus 204, methods 'GET,HEAD,PUT,PATCH,POST,DELETE', inside the `defaults` object at lines 8-13 of a fallback-chunked 1-40 window)."
+    },
+    {
+      "id": "Q39",
+      "category": "natural_language_phrasing",
+      "repo": "currentcy_agent",
+      "query": "Imagine a user types a message to the currency agent that's way too short, or way too long -- what's the exact wording the system gives back to explain why it won't go ahead and process it?",
+      "expected_evidence": [{"file_path": "currency_agent/guardrails.py", "start_line": 128, "end_line": 147}],
+      "notes": "Natural-language rephrasing of Q05 (same literal error string, 'Message is too short or too long. Please keep it between 3-500 characters.', inside validate_input's function body)."
+    },
+    {
+      "id": "Q40",
+      "category": "natural_language_phrasing",
+      "repo": "multi_agent_customer_support",
+      "query": "Let's say I'm a customer and I want to open a brand-new support ticket by calling the API directly -- what's the exact HTTP verb and URL path I would need to send my request to?",
+      "expected_evidence": [{"file_path": "backend/api/main.py", "start_line": 123, "end_line": 125}],
+      "notes": "Natural-language rephrasing of Q17 (same ground truth: POST /api/tickets)."
+    },
+    {
+      "id": "Q41",
+      "category": "natural_language_phrasing",
+      "repo": "multi_agent_customer_support",
+      "query": "When somebody creates a new CrewManager instance without passing any arguments at all, what LLM model name does it quietly fall back to, and is the QA review agent included in the crew by default?",
+      "expected_evidence": [{"file_path": "backend/agents/crew_manager.py", "start_line": 16, "end_line": 112}],
+      "notes": "Natural-language rephrasing of Q19 (same ground truth: model_name: str = \"gpt-4\", use_qa: bool = True)."
+    },
+    {
+      "id": "Q42",
+      "category": "natural_language_phrasing",
+      "repo": "multi_agent_project",
+      "query": "Say I wanted to actually run this project myself on my own machine -- is there some kind of secret key or credential I'd need to go get and set up first, and where in the code does it actually get read?",
+      "expected_evidence": [{"file_path": ".env.example"}],
+      "notes": "Natural-language rephrasing of Q13 (same ground truth: GEMINI_API_KEY)."
+    },
+    {
+      "id": "Q43",
+      "category": "natural_language_phrasing",
+      "repo": "spam_email_filtering",
+      "query": "When this app first starts up, what pair of previously-trained files does it pull off disk, and what does each one get used for afterward?",
+      "expected_evidence": [{"file_path": "app.py", "start_line": 1, "end_line": 6}],
+      "notes": "Natural-language rephrasing of Q31 (same ground truth: spam.pkl the trained classifier, vectorizer.pkl the CountVectorizer used to transform input text)."
+    },
+    {
+      "id": "Q44",
+      "category": "cross_file_dependency",
+      "repo": "multi_agent_customer_support",
+      "query": "If a customer's inquiry comes in flagged as priority 'high' or 'urgent', which internal method does CrewManager.process_inquiry route it to instead of the normal handler, and what does the normal path get called instead?",
+      "expected_evidence": [{"file_path": "backend/agents/crew_manager.py", "start_line": 16, "end_line": 112}],
+      "notes": "New, independently verified ground truth (read directly from the live container): process_inquiry checks `if priority in [\"high\", \"urgent\"]: return self._handle_escalated_inquiry(...)` else `self._handle_standard_inquiry(...)`."
+    },
+    {
+      "id": "Q45",
+      "category": "cross_file_dependency",
+      "repo": "multi_agent_customer_support",
+      "query": "The very first time SupportService.handle_customer_message runs for a ticket it's never seen before, which ConversationService method gets called to set that up, and which class actually does the work of producing the reply text?",
+      "expected_evidence": [
+        {"file_path": "backend/services/support_service.py", "start_line": 22, "end_line": 104},
+        {"file_path": "backend/agents/crew_manager.py", "start_line": 16, "end_line": 112}
+      ],
+      "notes": "Reuses Q16's independently hand-verified ground truth from a different angle: ConversationService.create_conversation (no existing conversation) establishes it, then CrewManager.process_inquiry generates the actual response."
+    },
+    {
+      "id": "Q46",
+      "category": "architecture",
+      "repo": "nodejs_microservices_example",
+      "query": "Walk me through what happens end to end, across services, the moment a new order gets created -- how does the expiration service even find out about it, and what does it do once it knows?",
+      "expected_evidence": [
+        {"file_path": "orders/src/events/publishers/order-created-publisher.ts", "start_line": 1, "end_line": 5},
+        {"file_path": "expiration/src/events/listeners/order-created-listener.ts", "start_line": 1, "end_line": 24}
+      ],
+      "notes": "Natural-language rephrasing of Q28's already hand-verified ground truth (orders publishes OrderCreatedEvent over NATS; expiration's OrderCreatedListener schedules a delayed Bull/Redis job for the expiresAt time)."
+    },
+    {
+      "id": "Q47a",
+      "category": "multi_turn",
+      "repo": "cors",
+      "query": "What does the isOriginAllowed function do?",
+      "expected_evidence": [{"file_path": "lib/index.js", "start_line": 19, "end_line": 34}],
+      "notes": "Turn 1 of a new multi-turn pair (repeats Q04's verified ground truth as the opening turn)."
+    },
+    {
+      "id": "Q47b",
+      "category": "multi_turn",
+      "repo": "cors",
+      "query": "Is it actually called from anywhere else in that same file, and if so, what's that caller trying to decide when it calls it?",
+      "expected_evidence": [
+        {"file_path": "lib/index.js", "start_line": 19, "end_line": 34},
+        {"file_path": "lib/index.js", "start_line": 36, "end_line": 75}
+      ],
+      "depends_on": "Q47a",
+      "notes": "Turn 2. 'It' has no antecedent without Q47a establishing isOriginAllowed. Ground truth, independently verified live (grep + source read): isOriginAllowed recursively calls itself for array-form origins (line 22) and is called from configureOrigin (line 58, inside the 36-75 chunk) to decide whether the request's Origin header is allowed before setting the Access-Control-Allow-Origin response header."
+    },
+    {
+      "id": "Q48a",
+      "category": "multi_turn",
+      "repo": "multi_agent_project",
+      "query": "Is there a function or class that searches academic papers? Where is it defined?",
+      "expected_evidence": [{"file_path": "sub_agents/academic_websearch/agent.py", "start_line": 1, "end_line": 20}],
+      "notes": "Turn 1 of a new multi-turn pair, repeating Q12's verified ground truth as the opening turn."
+    },
+    {
+      "id": "Q48b",
+      "category": "multi_turn",
+      "repo": "multi_agent_project",
+      "query": "Switching topics completely -- does this project use Docker for deployment anywhere?",
+      "expected_evidence": [],
+      "depends_on": "Q48a",
+      "notes": "Turn 2 is a deliberate topic change with NO referent back to Q48a (no pronoun, no ellipsis) -- this is the 'irrelevant history must not contaminate an unrelated new question' regression test. It must NOT be treated as a follow-up (looks_like_followup must return False) and must answer standalone. Ground truth, independently verified live (`find ... -iname 'dockerfile*'` against the real container clone): no Dockerfile anywhere in this repository -- correct answer is 'no'."
+    },
+    {
+      "id": "Q49a",
+      "category": "multi_turn",
+      "repo": "currentcy_agent",
+      "query": "What LLM model does the GuardedAgent use?",
+      "expected_evidence": [{"file_path": "currency_agent/agent.py", "start_line": 32, "end_line": 83}],
+      "notes": "Turn 1 of a new multi-turn pair (repeats Q06's verified ground truth, model=\"gemini-2.5-flash\", as the opening turn; expected range widened to match this file's actual post-ADR-033 chunk boundaries)."
+    },
+    {
+      "id": "Q49b",
+      "category": "multi_turn",
+      "repo": "currentcy_agent",
+      "query": "And what checks does it run before ever sending that message to the model?",
+      "expected_evidence": [
+        {"file_path": "currency_agent/agent.py", "start_line": 32, "end_line": 83},
+        {"file_path": "currency_agent/guardrails.py", "start_line": 12, "end_line": 34},
+        {"file_path": "currency_agent/guardrails.py", "start_line": 37, "end_line": 52}
+      ],
+      "depends_on": "Q49a",
+      "notes": "Turn 2. 'It'/'that model' refer back to Q49a's GuardedAgent/gemini-2.5-flash. Ground truth (same facts as Q07/Q08, already verified): validate_input runs check_message_length, check_prompt_injection, and check_currency_relevance before GuardedAgent.run() ever calls the LLM."
+    },
+    {
+      "id": "Q55a",
+      "category": "multi_turn",
+      "repo": "multi_agent_project",
+      "query": "What LLM model does the academic_newresearch agent use?",
+      "expected_evidence": [{"file_path": "sub_agents/academic_newresearch/agent.py", "start_line": 8, "end_line": 13}],
+      "notes": "Turn 1. This is the EXACT question from the original audit's live-reproduced root-cause-#2 example. Ground truth: instantiated with model=MODEL, which this repository never defines -- the honest answer states the model is not disclosed/defined, not a fabricated model name."
+    },
+    {
+      "id": "Q55b",
+      "category": "multi_turn",
+      "repo": "multi_agent_project",
+      "query": "What about the other one?",
+      "expected_evidence": [{"file_path": "sub_agents/academic_websearch/agent.py", "start_line": 1, "end_line": 20}],
+      "depends_on": "Q55a",
+      "notes": "Turn 2. This is the EXACT follow-up fragment both the original audit AND the follow-up evaluation independently live-reproduced as a hard failure ('insufficient information to determine what the other one refers to') prior to ADR-036. 'The other one' refers to the sibling sub-agent not discussed in Q55a -- academic_websearch_agent, defined in sub_agents/academic_websearch/agent.py. This is the single most direct, intentional before/after demonstration question for ADR-036 in this benchmark."
+    }
+  ]
+}

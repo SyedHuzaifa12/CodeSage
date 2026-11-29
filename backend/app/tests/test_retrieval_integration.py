@@ -18,6 +18,7 @@ import uuid
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import select
 
 from app.core.config import get_settings
 from app.db.postgres import check_postgres_connection, get_session_factory
@@ -87,13 +88,30 @@ async def seeded_repository(infra):
             )
         )
 
+        # ADR-032 fixture text: deliberately includes a literal error message,
+        # an API route, an env var name, an import statement, and a comment —
+        # each only reachable via full-text search over chunk content, never
+        # via symbol/file-name lexical search (none of these is the symbol's
+        # own name), and none of these tokens appears in any other chunk.
+        chunk_content = (
+            "import os\n"
+            "from app.config import DATABASE_URL\n\n"
+            "class AuthService:\n"
+            "    \"\"\"Handles user authentication and login sessions.\"\"\"\n\n"
+            "    ROUTE = \"/api/v1/auth/login\"\n\n"
+            "    def authenticate(self, token):\n"
+            "        # look up the session token in the cache\n"
+            "        if not token:\n"
+            "            raise ValueError(\"invalid or expired auth token\")\n"
+            "        return os.environ.get(\"DATABASE_URL\")\n"
+        )
         chunk_id = uuid.uuid4()
         session.add(
             KnowledgeChunk(
                 id=chunk_id, repository_id=repository.id, file_id=auth_file.id, symbol_id=auth_service.id,
                 chunk_index=0, chunk_type="symbol", start_line=1, end_line=30, char_count=400,
                 language="Python", content_hash="a" * 64, file_content_hash="b" * 64,
-                embedding_model_version=settings.llm.embedding_version,
+                embedding_model_version=settings.llm.embedding_version, content=chunk_content,
             )
         )
         await session.commit()
@@ -145,6 +163,202 @@ class TestPostgresLexicalRetrieval:
             service = RetrievalService(session, get_settings())
             result = await service.query(repository_id, "CompletelyUnrelatedXyzToken", top_k=10, sources=["lexical"])
         assert result.results == []
+
+
+class TestChunkContentFullTextSearch:
+    """ADR-032: direct unit coverage for ``search_chunk_content_by_query``.
+
+    Each case targets a token that exists only inside the fixture chunk's
+    *body* (never in a symbol name or file path) — exactly the gap
+    ADR-017/ADR-003 documented as an accepted lexical-search limitation.
+    """
+
+    async def test_literal_string_inside_function_body(self, seeded_repository) -> None:
+        repository_id, _ = seeded_repository
+        session_factory = get_session_factory()
+        async with session_factory() as session:
+            from app.retrieval.repository import search_chunk_content_by_query
+
+            rows = await search_chunk_content_by_query(session, repository_id, ["expired", "auth", "token"], limit=10)
+        assert len(rows) == 1
+        assert rows[0][1] == "app/auth.py"
+
+    async def test_error_message_string(self, seeded_repository) -> None:
+        repository_id, _ = seeded_repository
+        session_factory = get_session_factory()
+        async with session_factory() as session:
+            from app.retrieval.repository import search_chunk_content_by_query
+
+            rows = await search_chunk_content_by_query(session, repository_id, ["invalid", "expired"], limit=10)
+        assert len(rows) == 1
+
+    async def test_api_route_path(self, seeded_repository) -> None:
+        """Postgres's ``simple`` parser tokenizes a slash-separated path as one lexeme
+        (confirmed live: ``to_tsvector('simple', '/api/v1/auth/login')`` produces a
+        single ``'/api/v1/auth/login'`` token, not four word tokens) — so the query
+        must be the route string itself, not its words space-separated. Documented
+        as a known limitation in ADR-032's trade-offs.
+        """
+        repository_id, _ = seeded_repository
+        session_factory = get_session_factory()
+        async with session_factory() as session:
+            from app.retrieval.repository import search_chunk_content_by_query
+
+            rows = await search_chunk_content_by_query(session, repository_id, ["/api/v1/auth/login"], limit=10)
+        assert len(rows) == 1
+
+    async def test_env_var_name(self, seeded_repository) -> None:
+        repository_id, _ = seeded_repository
+        session_factory = get_session_factory()
+        async with session_factory() as session:
+            from app.retrieval.repository import search_chunk_content_by_query
+
+            rows = await search_chunk_content_by_query(session, repository_id, ["DATABASE_URL"], limit=10)
+        assert len(rows) == 1
+
+    async def test_import_statement(self, seeded_repository) -> None:
+        repository_id, _ = seeded_repository
+        session_factory = get_session_factory()
+        async with session_factory() as session:
+            from app.retrieval.repository import search_chunk_content_by_query
+
+            rows = await search_chunk_content_by_query(session, repository_id, ["import", "os"], limit=10)
+        assert len(rows) == 1
+
+    async def test_comment_text(self, seeded_repository) -> None:
+        repository_id, _ = seeded_repository
+        session_factory = get_session_factory()
+        async with session_factory() as session:
+            from app.retrieval.repository import search_chunk_content_by_query
+
+            rows = await search_chunk_content_by_query(
+                session, repository_id, ["look", "session", "token"], limit=10
+            )
+        assert len(rows) == 1
+
+    async def test_no_match_returns_empty(self, seeded_repository) -> None:
+        repository_id, _ = seeded_repository
+        session_factory = get_session_factory()
+        async with session_factory() as session:
+            from app.retrieval.repository import search_chunk_content_by_query
+
+            rows = await search_chunk_content_by_query(
+                session, repository_id, ["completely", "unrelated", "xyz", "phrase"], limit=10
+            )
+        assert rows == []
+
+    async def test_empty_token_list_returns_empty_without_querying(self, seeded_repository) -> None:
+        repository_id, _ = seeded_repository
+        session_factory = get_session_factory()
+        async with session_factory() as session:
+            from app.retrieval.repository import search_chunk_content_by_query
+
+            rows = await search_chunk_content_by_query(session, repository_id, [], limit=10)
+        assert rows == []
+
+    async def test_or_semantics_matches_on_partial_token_overlap(self, seeded_repository) -> None:
+        """ADR-034: a query need not contain every one of its words in the chunk to match.
+
+        Mixes one real content word ("token") with several words that do
+        not appear anywhere in the fixture chunk — under the pre-ADR-034
+        AND-of-everything behavior this would have matched zero rows.
+        """
+        repository_id, _ = seeded_repository
+        session_factory = get_session_factory()
+        async with session_factory() as session:
+            from app.retrieval.repository import search_chunk_content_by_query
+
+            rows = await search_chunk_content_by_query(
+                session, repository_id,
+                ["what", "token", "does", "this", "service", "actually", "store", "somewhere"],
+                limit=10,
+            )
+        assert len(rows) == 1
+        assert rows[0][1] == "app/auth.py"
+
+    async def test_chunk_with_no_content_never_matches(self, seeded_repository) -> None:
+        """A chunk whose ``content`` hasn't been backfilled (``NULL``) must never match."""
+        repository_id, ids = seeded_repository
+        session_factory = get_session_factory()
+        async with session_factory() as session:
+            payment_file = (
+                await session.execute(
+                    select(File).where(File.repository_id == repository_id, File.path == "app/payment.py")
+                )
+            ).scalar_one()
+            session.add(
+                KnowledgeChunk(
+                    id=uuid.uuid4(), repository_id=repository_id, file_id=payment_file.id,
+                    symbol_id=ids["payment_repo_id"], chunk_index=0, chunk_type="symbol",
+                    start_line=1, end_line=15, char_count=100, language="Python",
+                    content_hash="c" * 64, file_content_hash="d" * 64,
+                    embedding_model_version=get_settings().llm.embedding_version, content=None,
+                )
+            )
+            await session.commit()
+
+            from app.retrieval.repository import search_chunk_content_by_query
+
+            rows = await search_chunk_content_by_query(session, repository_id, ["PaymentRepository"], limit=10)
+        assert rows == []
+
+    async def test_repository_isolation_content_never_leaks_across_repositories(self, seeded_repository) -> None:
+        repository_a_id, _ = seeded_repository
+        session_factory = get_session_factory()
+
+        async with session_factory() as session:
+            repository_b = Repository(
+                id=uuid.uuid4(), name=f"retrieval-test-fts-b-{uuid.uuid4().hex[:8]}",
+                local_path="/tmp/does-not-need-to-exist", status="ready", indexing_status="indexed",
+            )
+            session.add(repository_b)
+            await session.flush()
+            file_b = File(id=uuid.uuid4(), repository_id=repository_b.id, path="app/other.py", language="Python")
+            session.add(file_b)
+            await session.flush()
+            session.add(
+                KnowledgeChunk(
+                    id=uuid.uuid4(), repository_id=repository_b.id, file_id=file_b.id, chunk_index=0,
+                    chunk_type="fallback", start_line=1, end_line=5, char_count=50, language="Python",
+                    content_hash="e" * 64, file_content_hash="f" * 64,
+                    embedding_model_version=get_settings().llm.embedding_version,
+                    content="raise ValueError(\"invalid or expired auth token\")",
+                )
+            )
+            await session.commit()
+
+        try:
+            from app.retrieval.repository import search_chunk_content_by_query
+
+            async with session_factory() as session:
+                rows_a = await search_chunk_content_by_query(session, repository_a_id, ["invalid", "expired"], limit=10)
+                rows_b = await search_chunk_content_by_query(session, repository_b.id, ["invalid", "expired"], limit=10)
+            assert len(rows_a) == 1 and rows_a[0][1] == "app/auth.py"
+            assert len(rows_b) == 1 and rows_b[0][1] == "app/other.py"
+            assert rows_a[0][0].id != rows_b[0][0].id
+        finally:
+            async with session_factory() as session:
+                db_repository_b = await session.get(Repository, repository_b.id)
+                if db_repository_b is not None:
+                    await session.delete(db_repository_b)
+                    await session.commit()
+
+
+class TestLexicalChunkContentViaFusion:
+    """ADR-032, through the real pipeline: a literal string only in a chunk body
+    now also surfaces via lexical fusion, not only (or not at all) semantically.
+    """
+
+    async def test_literal_string_surfaces_via_lexical_fusion(self, seeded_repository) -> None:
+        repository_id, _ = seeded_repository
+        session_factory = get_session_factory()
+        async with session_factory() as session:
+            service = RetrievalService(session, get_settings())
+            result = await service.query(
+                repository_id, "invalid or expired auth token", top_k=10, sources=["lexical"]
+            )
+        assert any(r.file_path == "app/auth.py" and "lexical" in r.sources for r in result.results)
+        assert result.stats.candidates_lexical >= 1
 
 
 class TestQdrantSemanticRetrieval:

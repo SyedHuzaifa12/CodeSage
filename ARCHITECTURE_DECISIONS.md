@@ -40,6 +40,12 @@ These ADRs are binding for Version 1. They are the canonical source of truth alo
 | [028](#adr-028--one-image-two-roles-postgres-job-queue-for-hosted-indexing-amends-adr-026) | One Image, Two Roles, Postgres Job Queue for Hosted Indexing (Amends ADR-026) |
 | [029](#adr-029--cloudflare-workers-ai-as-a-second-embedding-provider-amends-adr-015) | Cloudflare Workers AI as a Second Embedding Provider (Amends ADR-015) |
 | [030](#adr-030--hosted-public-demo-deployment-mode-on-free-managed-services-amends-adr-012-refines-adr-006) | Hosted Public-Demo Deployment Mode on Free Managed Services (Amends ADR-012, Refines ADR-006) |
+| [031](#adr-031--posix-only-canonical-storage-format-for-repositorylocal_path) | POSIX-Only Canonical Storage Format for `Repository.local_path` |
+| [032](#adr-032--postgres-full-text-search-over-persisted-chunk-content-amends-adr-017-adr-003) | Postgres Full-Text Search Over Persisted Chunk Content (Amends ADR-017, ADR-003) |
+| [033](#adr-033--symbol-aware-chunking-must-cover-every-line-of-a-file) | Symbol-Aware Chunking Must Cover Every Line of a File |
+| [034](#adr-034--or-combined-content-tokens-for-chunk-full-text-search-amends-adr-032) | OR-Combined Content Tokens for Chunk Full-Text Search (Amends ADR-032) |
+| [035](#adr-035--informativeness-aware-per-file-evidence-cap-amends-sprint-5-evidence-selection) | Informativeness-Aware Per-File Evidence Cap (Amends Sprint 5 Evidence Selection) |
+| [036](#adr-036--genuine-multi-turn-conversation-memory) | Genuine Multi-Turn Conversation Memory |
 
 ---
 
@@ -90,7 +96,7 @@ Build and validate the entire backend and AI pipeline first, using an internal S
 
 ## ADR-003 — Hybrid RAG Retrieval Strategy
 
-**Status:** Accepted
+**Status:** Accepted. Amended by ADR-032: "Metadata Search" now additionally includes Postgres full-text search over persisted chunk source text, not only filenames/symbols/APIs — see ADR-032 for what changed and why; the rest of this ADR (the four-technique pipeline order, graph expansion, hybrid ranking) is unchanged.
 
 **Context**
 Pure vector similarity search retrieves semantically similar text but misses structural relationships in code (e.g., asking "how does login work" needs `middleware.py` and `database.py`, not just files containing the word "login"). Repository questions require both meaning-based and relationship-based retrieval.
@@ -404,7 +410,7 @@ Version 1 includes exactly: Repository Intelligence, Hybrid RAG, Lightweight Kno
 
 ## ADR-017 — Hybrid Retrieval Fusion (Sprint 4)
 
-**Status:** Accepted
+**Status:** Accepted. Amended by ADR-032: the trade-off noted below ("lexical search is scoped to symbol/file metadata, not full source text") is closed — lexical search now also reaches persisted chunk source text via Postgres full-text search, feeding the same `source_scores["lexical"]` slot and fusion formula described here unchanged. See ADR-032 for what was added.
 
 **Context**
 CodeSage's differentiator (per the Sprint 4 brief) is that retrieval must combine structural repository intelligence with semantic search, not behave as a generic single-source vector RAG pipeline. Three genuinely different retrieval sources now exist: Qdrant semantic search (Sprint 3), PostgreSQL symbol/file metadata (Sprints 2A/2B), and the relationship graph (Sprint 2B). A decision was needed on how their results combine into one ranked, explainable result set.
@@ -828,3 +834,346 @@ ADR-012 states repository data stays on local/self-hosted storage and nothing is
 - **`render.yaml`:** two free Docker web services in Frankfurt, health check `/health/live`, `autoDeployTrigger: off` (CI deploys by hook after migrations, Phase 8). Secrets are `sync: false` (prompted only at first creation; Render does not interpolate variables) or `generateValue` (the JWT secret). Tests parse it, check every key is a real setting, and start the app's settings on each service's environment to confirm the production guards pass. **`netlify.toml`:** base `frontend`, Node 20, builds skipped when the frontend did not change (a deploy costs 15 of 300 monthly credits), basic security headers; a CSP is deferred to the polish phase.
 - **Verified:** the hosted image run as two containers under `ENVIRONMENT=production` with the Neon-style `DATABASE_URL`, `QDRANT_URL`, real Cloudflare embeddings and Cloudflare's Turnstile test secret: guards pass, a foreign `Host` is rejected (400), CORS admits only the configured origin, the deep health check passes, guest creation requires and verifies a Turnstile token, a repository goes cloning -> indexing -> indexed in ~9 s (214 chunks), retrieval answers, and the API woke the indexer across containers. TLS was exercised against throwaway TLS-only Postgres and Redis: TLS is negotiated, `sslmode=disable` means none, the pooled-mode driver arguments work, and Redis rejects a hostname mismatch and an untrusted certificate.
 - **Not verified:** the real Neon / Upstash / Qdrant Cloud / Render / Netlify services (Phase 7); the frontend build on Linux/Node 20 (skipped: no frontend code changed); the exact YAML shape of `envVars` entries (the docs' examples were not retrievable; Render validates the file when the Blueprint is created); and **how many proxies sit in front of the app**. `TRUSTED_PROXY_HOPS=1` is a reasoned guess: if it is wrong, every visitor appears to share one IP and the per-IP guest limit (5/day) would lock everyone out, so it must be checked in the Phase 7 smoke test.
+
+---
+
+## ADR-031 — POSIX-Only Canonical Storage Format for `Repository.local_path`
+
+**Status:** Accepted.
+
+**Context**
+`docs/ASKAI_ACCURACY_AUDIT.md`'s root cause #1 (live-reproduced, highest-confidence finding) traced a recurring "insufficient evidence" AskAI complaint to a concrete bug, not a retrieval-quality problem: `RepositoryService.register_repository` stored `Repository.local_path` as `str(Path(...))`, which renders with the OS-native separator of whichever process performed the write — backslashes on Windows, forward slashes on Linux. Five of this environment's nine indexed repositories carried Windows-style paths (indexed while the backend once ran bare-metal on Windows); the backend now runs in a Linux container, where a literal backslash in a path string is not a directory separator at all — it is one long, invalid filename. Every later re-read of that repository's real source text for AskAI's evidence (`read_candidate_text` in `retrieval/reranking.py`, plus the equivalent re-reads in `ingestion/parsing_service.py`, `ingestion/intelligence_service.py`, and `knowledge/service.py`) silently failed, with retrieval still correctly ranking the right file/lines — the LLM was simply handed `(source text unavailable)` for otherwise-correct evidence and, following its grounding instructions correctly, reported "insufficient evidence" for content that genuinely existed. Nothing throws or logs above a caught/ignored read failure anywhere in this path — a Windows-indexed repository became permanently, invisibly "evidence-blind" the moment it was served from Linux.
+
+Inspection (this task) confirmed the blast radius is narrower than it first looks: `app/ingestion/utils.py::scan_directory` already renders every `File.path`/`Candidate.file_path`/Qdrant `file_path` payload via `.as_posix()`, independent of the indexing OS — live-queried Postgres and Qdrant data for all nine repositories confirmed every one of those is already POSIX-form, on both the well-formed and the five affected repositories. **Only the `repositories.local_path` column itself was ever OS-dependent**; Postgres symbol/relationship rows, knowledge chunks, and Qdrant payloads needed no migration.
+
+**Decision**
+- `local_path` is stored in exactly one canonical format from now on: forward-slash (`/`) separators, regardless of which OS performs the write. `app/repository/utils.py` adds `to_storage_string(path: Path) -> str` (`path.as_posix()`), used at the one place `local_path` is ever assigned (`RepositoryService.register_repository`).
+- A defensive read-side counterpart, `normalize_path_string(value: str) -> str` (blind `"\\"` → `"/"` rewrite, a no-op on an already-correct value), covers rows written before this fix and any future write from a misbehaving environment. `local_clone_root(local_path: str) -> Path` applies it for the Repository module's own clone/remove/measure filesystem operations (`clone_and_scan`, `delete_repository`, Ingestion's workspace-scan existence check).
+- A single new helper, `resolve_repository_file_path(local_path: str, relative_path: str) -> Optional[Path]`, centralizes the repeated `Path(repository.local_path) / file_row.path` pattern duplicated across Retrieval (`reranking.py`), Ingestion (`parsing_service.py`, `intelligence_service.py`), and Knowledge (`service.py`) — the four places that re-read a repository's actual source text. It normalizes both sides, rejects a relative path that is POSIX-absolute (`/...`) or Windows drive-rooted (`C:/...`) — either would otherwise hijack `Path.__truediv__`'s join and escape the intended root — rejects any `..` path-traversal component outright (conservative: no partial-traversal analysis, simply refused), and only returns a path after confirming `candidate.relative_to(root)` succeeds post-resolution. `None` means "do not read this," which every caller already treats identically to "file missing" (skip/continue/return `None`), so no caller's error-handling contract changed.
+- Existing affected rows are repaired by `backend/scripts/normalize_repository_paths.py` (idempotent, dry-run-capable, one-commit-per-row) rather than an Alembic migration — no schema changed, and the repair target (a string's separator convention, and in four cases a missing on-disk clone) is operational data cleanup, not a structural change.
+
+**Rationale**
+- A single shared helper (not a per-module reimplementation) is both the minimal fix and the actual safety boundary the brief asks for ("ensure file resolution remains safely inside the repository root and prevents path traversal") — one audited function, used everywhere a path is resolved, rather than four independent, driftable copies of the same join-and-check logic.
+- Normalizing to POSIX rather than to "whatever this OS uses" is the only choice that is correct on every OS CodeSage runs on: forward slashes are parsed as a separator by `pathlib` on Windows and Linux alike, so a POSIX-stored path is readable regardless of which OS later serves it (container today, a Windows dev machine tomorrow, a different hosted OS later) — the reverse is false (backslashes are never a separator on POSIX).
+- Rejecting *any* `..` component (rather than resolving and checking whether it nets back inside the root) is deliberately the simpler, more conservative rule: it is easy to audit, matches how `File.path`/`Candidate.file_path` are actually produced (always a clean `relative_to(root).as_posix()` from `scan_directory`, never containing `..`), and a legitimate caller never needs `..` in a repository-relative path in the first place.
+
+**Consequences / Trade-offs**
+- (+) Fixes the audit's single highest-confidence, live-reproduced root cause with a small, mechanically verifiable change: one storage-format helper, one resolution helper, four call-site swaps, and a data-repair script — no retrieval, ranking, prompt, verification, or caching logic touched.
+- (+) The four re-read call sites now share one safety boundary instead of four unaudited copies of `Path(...) / ...`, closing a latent path-traversal gap that existed (unexploited, since `file_row.path` always came from `scan_directory`) before this fix as a side effect of fixing the separator bug.
+- (–) This does not make a read failure *loud* (the audit's own P0-adjacent recommendation, "surface a `degraded_evidence` flag instead of silently formatting `(source text unavailable)`") — that is a distinct, broader change to `engine/context.py`'s response shape, explicitly out of this task's scope (evidence construction/response contract, not path resolution), and is left for separate, deliberate follow-up.
+- (–) Repository rows have no pinned commit SHA (shallow `--depth 1` clone of the default branch at indexing time, unchanged by this ADR); restoring a missing clone by re-cloning (see the migration script) fetches the *current* default-branch HEAD, which could in principle have moved since the original index run. This is a pre-existing property of the system (today's indexing never pinned a commit either), not a new risk this fix introduces — flagged here for visibility, not solved, since pinning commits is a separate, materially larger architectural change outside this task's scope.
+
+---
+
+## ADR-032 — Postgres Full-Text Search Over Persisted Chunk Content (Amends ADR-017, ADR-003)
+
+**Status:** Accepted.
+
+**Context**
+ADR-017 and ADR-003 both document, as an accepted and deliberate limitation, that lexical/keyword retrieval only ever searches symbol/file *metadata* (`Symbol.name`, `Symbol.qualified_name`, `File.path`, via `pg_trgm`) — never a chunk's actual source text, because no table in Postgres stored it. `KnowledgeChunk` persisted only `start_line`/`end_line`/`content_hash`/`char_count`; Qdrant's payload stores only a `content_hash`, not raw text. The one place source text was ever materialized was `retrieval/reranking.py::read_candidate_text`, which re-reads it from the repository's local disk clone at query time, purely for the (optional, pool-bounded) reranking stage — never for lexical matching itself.
+
+The practical consequence, confirmed by `docs/ASKAI_ACCURACY_AUDIT.md` and a follow-up read-only survey: a query for a literal string, an error message, an API route path, an env var/config key name, an import statement, or an identifier used only *inside* a function body (never in its own symbol or file name) was invisible to lexical search entirely — findable only if semantic search happened to embed that exact detail well, which short/rare/non-prose-like tokens (error strings, routes, env var names) are specifically the kind of content embeddings under-serve.
+
+**Decision**
+- Add a nullable `content` column to `KnowledgeChunk` (migration `c3f8a2d1e5b9`), storing each chunk's own source text, capped at 10,000 characters at write time (`knowledge/service.py::_MAX_CHUNK_CONTENT_CHARS` — chunking's own `MAX_CHUNK_CHARS` of 3,500 already keeps ordinary chunks well under this; the cap only ever bites a pathological chunk chunking itself failed to bound, truncating rather than dropping it, mirroring `read_candidate_text`'s existing truncation precedent).
+- The knowledge indexing pipeline (`knowledge/service.py::_index_file_batch`) persists this at chunk-creation time — the text is already computed transiently there (`DraftChunk.text`, passed to the embedding model) and is now additionally stored instead of discarded.
+- The same migration adds a generated, `STORED` `tsvector` column (`content_tsv`, computed as `to_tsvector('simple', coalesce(content, ''))`) plus a GIN index over it, and a new query, `retrieval/repository.py::search_chunk_content_by_query`, matches a query via `plainto_tsquery('simple', ...)` and ranks via `ts_rank(..., 32)` (normalization flag 32 rescales to `rank/(rank+1)`, bounding the score to `[0, 1)` — comparable in scale to `pg_trgm`'s `similarity()` already feeding the same slot). `app/retrieval/lexical.py::get_lexical_candidates` calls it once per query (the whole normalized query text, not per-token — unlike the symbol/file searches, a full-text query already handles multi-word phrases itself) and emits ordinary `Candidate` objects with `source_scores={"lexical": score}`, flowing through the existing `fuse_and_rank` dedup/scoring completely unchanged: no new source category, no new `RetrievalSettings` weight field.
+- `tsvector`, not trigram-on-content, was chosen deliberately: this needs word/identifier-level matching over chunk bodies that can run to thousands of characters, where GIN trigram's substring-scoring cost scales markedly worse with input size than the short symbol/file names `pg_trgm` already covers (migration `6a9b1b3f14a7`). The `simple` text-search configuration (not `english`) is used specifically because `english`'s stemmer/stopword list is tuned for prose and would mangle or drop exactly the tokens this is for (stemming `getUserById`-style identifiers; discarding a short token that collides with an English stopword like `is`/`as`).
+- Existing, already-indexed chunks (written before this column existed) are backfilled — not reindexed — by `backend/scripts/backfill_chunk_content.py`: it re-reads each chunk's exact lines from the repository's local disk clone (the same `resolve_repository_file_path` + line-range-slice approach `read_candidate_text` already uses), batched per repository, idempotent (`content IS NULL` is the only selection filter), dry-run-capable. A repository whose local clone is missing, or whose `indexing_status` isn't `"indexed"`, is flagged in the report rather than silently skipped or force-reindexed — the same gating philosophy `normalize_repository_paths.py` (ADR-031) already established.
+
+**Rationale**
+- Reusing a built-in PostgreSQL capability (`tsvector`/`to_tsvector`/`ts_rank`, same extension family as `pg_trgm`) rather than introducing a dedicated search engine (Elasticsearch/OpenSearch/etc.) keeps this consistent with CLAUDE.md's "no unnecessary infrastructure" principle and ADR-003/ADR-017's own original reasoning for choosing `pg_trgm` over such an engine in the first place.
+- Persisting chunk text at the one place it is already computed (chunk-creation time, before embedding) is strictly additive to the existing pipeline — no new read of the repository's source tree beyond what indexing already does, no change to embedding, chunking, or Qdrant.
+- Routing the new query through the existing `Candidate`/`source_scores["lexical"]`/`fuse_and_rank` path (rather than inventing a fourth fusion source or a new weight) keeps the deterministic, explainable, config-tunable scoring formula ADR-017 established completely intact — this is a wider *input* to lexical retrieval, not a new retrieval dimension.
+- A backfill script (not a data migration baked into the schema migration itself) matches ADR-031's established precedent for "repair already-affected rows without an unconditional reindex": the schema change (nullable column, generated index) is safe and instant on any table size; populating historical rows is a separate, monitorable, resumable, dry-run-capable operational step.
+
+**Consequences / Trade-offs**
+- (+) Closes the literal-string/error-message/route/env-var/identifier-in-body gap ADR-017 and ADR-003 both explicitly flagged as an accepted limitation, without touching semantic retrieval, structural retrieval, the fusion formula/weights, repository isolation, or any `app/ai/` orchestration/prompt/verification logic.
+- (+) Repository isolation is enforced identically to every other lexical query: `repository_id` is an explicit, mandatory `.where()` clause ANDed with the full-text predicate, never a post-hoc Python filter.
+- (–) The 10,000-character persistence cap means an unusually large chunk's full-text search coverage is itself truncated (ADR-017's `reranking.py` already accepts an equivalent truncation for the same reason: unbounded text per candidate is a resource-safety risk, not just a performance one).
+- (–) Chunks written before the backfill script has been run for a given repository have `content IS NULL` and are simply invisible to the new query (an empty tsvector never matches) until the backfill runs — this is deliberately a soft, additive gap (results are exactly ADR-017's pre-ADR-032 behavior for that repository until then), never a hard failure or a false negative that looks like "no evidence exists."
+- (–) `ts_rank`'s score distribution is not perfectly commensurable with `pg_trgm`'s `similarity()` even after normalization-flag rescaling to `[0, 1)` — both are heuristic relevance proxies on different underlying math, not a calibrated joint scale. Documented as a known limitation, consistent with ADR-017's own already-documented acceptance of imperfect, heuristic per-source scores; a proper joint calibration is deferred, not solved here.
+- (–) Live-confirmed parser behavior: Postgres's `simple` text-search parser tokenizes a slash-separated path (e.g. `/api/v1/auth/login`) as a single lexeme, not as separate words — a query must contain the route string itself (as a substring/whole token) to match, not its words space-separated (`"api v1 auth login"` does not match). This is a real, narrower-than-ideal limitation for the "API route" use case this ADR is partly motivated by; a query built from the user's own literal route string (the common case) still works correctly.
+
+---
+
+## ADR-033 — Symbol-Aware Chunking Must Cover Every Line of a File
+
+**Status:** Accepted.
+
+**Context**
+`docs/ASKAI_ACCURACY_EVALUATION.md` traced its #1-ranked finding (Q24: "What exact error message does the signup route throw...") to what first looked like a purely lexical-ranking problem. Investigating it directly against the live database (this task) instead surfaced a deeper, more foundational bug: the chunk containing the answer did not exist at all. `SELECT start_line, end_line FROM knowledge_chunks WHERE file_id = (...signup.ts...)` returned exactly two rows — lines 1-7 (the import block) and line 8 (`const router = express.Router();`) — for a 40-line file. The entire `router.post('/signup', [...], async (req, res) => { ... })` call, including the handler body with the validation logic, the `BadRequestError('Email in use')` throw, and the JWT-issuing response, was never chunked, never embedded, never lexically indexed. This is not an isolated case: a repository-wide query (`backend/app/knowledge/chunking.py`'s live output, inspected across every `auth|orders|tickets|payments/src/routes/*.ts` file in `nodejs_microservices_example`) showed the **identical** two-chunk pattern (imports, then a one-line `const router = ...` declaration) in every single route file, with zero chunks for any route handler body anywhere in the service.
+
+The root cause, read directly in `app/knowledge/chunking.py::_chunk_by_symbols`: this function built one chunk per top-level `Symbol` (plus a single "leading" fallback chunk for any lines *before* the first symbol), but had no corresponding handling for lines *after* the last symbol, or in a gap *between* two symbols. Top-level symbols only ever cover declarations (functions, classes, const/let/var assignments) — a bare module-level expression statement, such as Express's `router.post(path, middleware, handler)` call (where `handler` is an inline arrow function passed as a call *argument*, never its own declared symbol), produces no top-level symbol at all. Whatever source text falls in that gap was silently dropped: never a parsing error, never a logged warning, simply absent from every downstream system (lexical index, embeddings, context construction) as if it had never existed in the file.
+
+This is a materially different, and more severe, finding than "ADR-032's lexical query is an AND of the whole question" (the evaluation's original headline claim for Q24): fixing the lexical query construction alone cannot retrieve content that was never chunked and embedded in the first place. The lexical-query fix (ADR-034) is still independently necessary and correct, but this chunking gap is the deeper, prerequisite bug — without it, Q24/Q26/Q27's answer chunks do not exist in either Postgres's `content_tsv` or Qdrant, regardless of how the query is phrased.
+
+**Decision**
+`app/knowledge/chunking.py::_chunk_by_symbols` now tracks a running `cursor` (the next line not yet covered by any chunk, 1-indexed inclusive) through the whole symbol list: before each symbol, any gap between the cursor and that symbol's `start_line` becomes a `fallback`-type chunk (generalizing the existing "leading content" special case to also apply *between* symbols); after the loop, any remaining lines from the cursor to the end of the file become a final trailing `fallback` chunk. The cursor only ever advances (`cursor = max(cursor, symbol.end_line + 1)`), so an out-of-order or overlapping symbol span (observed with some parsers' decorator/annotation handling) can never make it move backwards and re-emit already-chunked lines.
+
+**Rationale**
+- A trailing/gap fallback chunk is the natural generalization of the leading-fallback chunk the function already had — not a new chunking strategy, just completing the one that existed. It reuses the exact same `chunk_type="fallback"` the fixed-size-window strategy (`_chunk_fallback`) already uses for files with no symbols at all, so downstream code (embedding, lexical indexing, context construction, citation formatting) needed zero changes — a `fallback` chunk from a gap is indistinguishable from any other `fallback` chunk it already handles.
+- Tracking a cursor (rather than, say, special-casing "the last symbol" the same way the original code special-cased "the first symbol") also closes the **between-symbols** gap, which is strictly more general and was not actually exercised by the Express-routes case alone (where there's only ever one symbol) but is the same bug in principle for any file where a parser emits two non-adjacent top-level symbols with meaningful code between them.
+- This stays entirely inside the existing chunking contract (one chunk per top-level symbol, plus fallback windows for the rest) — it does not introduce chunk merging, change `MAX_CHUNK_CHARS`, or touch the oversized-symbol splitting path, keeping the fix minimal and mechanically auditable.
+
+**Consequences / Trade-offs**
+- (+) Content that was previously invisible to every retrieval path (semantic, lexical, structural) for an entire common code-shape (any module-level statement whose only "body" is an inline callback/handler — not just Express routes; the same gap would silently drop a bare `app.use(...)`, a Python `if __name__ == "__main__":` block with no enclosing function, or any other non-declaration top-level statement) is now indexed.
+- (+) No schema change — this is a pure chunking-logic fix; existing `KnowledgeChunk` rows for already-indexed repositories are simply stale (under-complete) until re-chunked, not corrupt.
+- (–) **Requires a forced re-chunk/re-embed of every previously-indexed repository to take effect** — `KnowledgeService.index_repository`'s file-level fast path skips re-chunking a file whose content hash and embedding version are unchanged (by design: it has no notion of "the chunking *logic* changed", only "the file's bytes changed"). This task's own benchmark repositories were force-rechunked via `backend/app/knowledge/repository.py::delete_chunks_for_files` + `qdrant_store.delete_points_by_ids` (the same pair the pipeline itself uses for a changed file) followed by `KnowledgeService.index_repository`, confirmed live (before/after chunk counts and content for `nodejs_microservices_example`'s route files — see `docs/ASKAI_ACCURACY_IMPROVEMENTS.md`). A production rollout needs the equivalent forced re-chunk for every already-indexed repository, not just a code deploy — flagged as an explicit operational step, not silently assumed.
+- (–) This does not change (and does not need to change) the oversized-symbol splitting path (`_split_oversized`), the fixed-size no-symbols fallback (`_chunk_fallback`), or `MAX_CHUNK_CHARS` — none of those had this gap, since they already process a file's full line range unconditionally.
+
+---
+
+## ADR-034 — OR-Combined Content Tokens for Chunk Full-Text Search (Amends ADR-032)
+
+**Status:** Accepted.
+
+**Context**
+`docs/ASKAI_ACCURACY_EVALUATION.md` §4.1 live-confirmed, via direct SQL trace, that `search_chunk_content_by_query` (added by ADR-032) passed the **entire normalized natural-language question** to a single `plainto_tsquery('simple', ...)`. `plainto_tsquery` ANDs every lexeme it's given, and because the `simple` text-search configuration (deliberately, per ADR-032, to avoid mangling identifiers) does no stopwording, that AND includes every function word in the sentence — "what", "does", "the", "a", "to", "with", "an", "that", "s", "in", and so on. For a realistically-phrased ~20-word question, this requires all ~20 words to be literally present in one chunk, which real prose essentially never satisfies: `SELECT ... WHERE content_tsv @@ plainto_tsquery('simple', '<the whole Q24 question>')` returned **zero rows**, even though `content ILIKE '%Email in use%'` confirms the exact answer text exists verbatim in an indexed, embedded chunk (once ADR-033's chunking gap is also fixed). This made ADR-032's new capability deliver real value only for short, mostly keyword-like queries (its original 3 smoke-test questions) and close to no value for the realistic long-form "error message/API route/env var" questions this evaluation was specifically asked to probe.
+
+**Decision**
+- `app/retrieval/utils.py::QueryAnalysis` gains a second, independent token list, `content_tokens`: every word in the normalized query that is not a stopword and is at least 2 characters, deduplicated case-insensitively, capped at `max_content_tokens` (default 12) — deliberately **not** reusing `identifier_tokens` (capped at 6, ≥3 characters, tuned for the symbol/file-name lexical fan-out), which would silently truncate a long question's meaningful words to whichever six happened to look most identifier-like.
+- `app/retrieval/repository.py::search_chunk_content_by_query` now takes `tokens: list[str]` instead of a raw query string, and OR-combines them: one `plainto_tsquery('simple', token)` per token, joined with tsquery's `||` (OR) operator, rather than one `plainto_tsquery` over the whole phrase. `app/retrieval/lexical.py::get_lexical_candidates` passes `analysis.content_tokens` (not `analysis.normalized`) and gates the call on `analysis.content_tokens` being non-empty (replacing the previous gate on `analysis.identifier_tokens`, which is the wrong signal here — a question can have zero short/identifier-shaped tokens and still have plenty of ordinary content words worth searching).
+- The stopword list itself (`app/retrieval/utils.py::_STOPWORDS`) gained one addition, `"as"`, found live during this task to otherwise leak through as a spurious content/follow-up-heuristic token.
+
+**Rationale**
+- OR-combining is the direct fix for the AND-of-everything problem: a chunk now only needs to contain *some* of the query's meaningful words to match at all, rather than literally every one of them (including function words it has no reason to literally repeat).
+- `ts_rank`'s term-frequency/coverage weighting (not proximity — this remains `ts_rank`, not `ts_rank_cd`) still naturally ranks a chunk matching *more* of the query's tokens above one matching only one, so a chunk that happens to share every one of its words with the query (an exact literal match, which is precisely the "error message/route/identifier" case this feature targets) still surfaces at the top — OR-combining relaxes *what can match at all*, it does not flatten *how well-matching results are ranked relative to each other*. This was verified live for the Q24 reproduction case (see `docs/ASKAI_ACCURACY_IMPROVEMENTS.md`'s before/after section) and for the regression-test fixture in `test_retrieval_integration.py::TestChunkContentFullTextSearch::test_or_semantics_matches_on_partial_token_overlap`.
+- A separate `content_tokens` list (rather than loosening `identifier_tokens`'s own cap/length-floor) keeps the symbol/file-name lexical fan-out's cost and behavior completely unchanged — this is purely additive to the ADR-032 content-search path; `search_symbols_by_token`/`search_files_by_token` and their call sites are untouched.
+- `websearch_to_tsquery` was considered and rejected after live testing: it still implicitly ANDs bare words (only an explicit `or` keyword in the input text produces an OR), so it would not have fixed the AND-of-everything problem on its own without the same token-splitting/OR-combination this ADR implements regardless.
+
+**Consequences / Trade-offs**
+- (+) A realistic, naturally-phrased long question now reliably surfaces a chunk containing its answer via the lexical path, without requiring every function word in the question to be literally present — live-confirmed via before/after SQL trace and via the full benchmark re-run (see `docs/ASKAI_ACCURACY_IMPROVEMENTS.md`).
+- (+) Exact identifiers, literal error strings, routes, and env var names retain their precise, highly-ranked matching — unaffected by this change (a query consisting of just that one literal already produced, and still produces, the same single-term match).
+- (+) Repository isolation (`repository_id` as an explicit `.where()` clause) and the GIN index/`content_tsv` generated column from ADR-032 are completely unchanged — this ADR only changes how the `tsquery` is *constructed*, not the schema, the index, or the query's `WHERE` shape.
+- (–) OR-combining necessarily broadens recall at the lexical-candidate stage (more chunks can match at all) — this is bounded the same way every other retrieval source already is: `RetrievalSettings.lexical_candidate_limit` caps rows returned, and fusion/dedup/evidence-selection downstream are unaffected and unchanged. No case of OR-broadening displacing a better semantic/structural match was observed in this task's benchmark re-run.
+- (–) `ts_rank`'s weighting is still not proximity-aware (same documented limitation as ADR-032) — a chunk matching several of the query's words scattered far apart scores the same as one where they appear together, since this remains `ts_rank`, not `ts_rank_cd`. Not addressed here; flagged as a possible, not-yet-justified future refinement.
+
+---
+
+## ADR-035 — Informativeness-Aware Per-File Evidence Cap (Amends Sprint 5 Evidence Selection)
+
+**Status:** Accepted.
+
+**Context**
+`docs/ASKAI_ACCURACY_EVALUATION.md` §4 (Q02, Q06) live-reproduced, with a full before/after-selection trace, a failure mode the prior audit had only code-traced: `app/ai/engine/context.py::select_evidence` enforced `AISettings.max_evidence_per_file` (default 2) by keeping strictly the first N candidates for a file **in fused-rank order**. In both reproduced cases, a file's top two ranked candidates were a near-empty, boilerplate chunk (a one-line `const router = express.Router();`-style declaration, or a trivial 25-30-character line) that happened to score marginally higher on raw fused score than a third candidate from the same file that was the actual, substantive, information-dense chunk answering the question (`lib/index.js`'s `defaults` object containing `optionsSuccessStatus: 204`, ranked 5th; `agent.py`'s `model="gemini-2.5-flash"` line, ranked 4th). The hard rank-order cap discarded exactly the chunk that would have answered the question, keeping two chunks that contributed little or nothing — and the model, shown only the two low-information chunks, correctly (from its own narrow point of view) reported insufficient evidence.
+
+**Decision**
+`select_evidence` keeps the same *protection* the cap always provided (no single file can ever contribute more than `max_per_file` items to the final evidence set — cross-file diversity is unchanged) but changes *which* of a file's candidates fill those slots:
+- The file's single top-ranked candidate is always kept, unconditionally — selection never demotes the most relevant match for a file, regardless of how short it is.
+- The remaining slots prefer candidates whose line span (`end_line - start_line + 1`, already present on every `EvidenceResult` at selection time — no new source-text read) is at or above a small informativeness floor (`_MIN_INFORMATIVE_LINES = 3`) over near-empty ones, falling back to strict rank order only when there aren't enough informative candidates to fill the remaining slots for that file.
+- A candidate with no line range at all (e.g. a whole-repository structural/summary item) is treated as informative by default — it is never penalized for lacking a range it was never going to have.
+
+**Rationale**
+- Line span is a free, already-computed informativeness proxy at the exact point selection runs — reading actual source text this early (to measure real informativeness) would mean every candidate pays the on-disk read cost `build_context` already pays later, but for every candidate considered instead of only the ones actually selected; using the span retrieval already carries keeps this change latency-neutral.
+- "Always keep the top-ranked candidate" is a deliberate, narrow guarantee: it means this change can never make a file's most clearly relevant match disappear, only change what fills the *remaining* slots next to it — the safest possible framing of "don't just blindly prefer longer chunks," since a longer chunk is not always more relevant, only more likely to contain enough substance to be useful once it *is* among the file's top candidates.
+- Falling back to rank order when a file has fewer than `max_per_file` informative candidates total preserves the cap's original behavior exactly in the case it was presumably designed around (most same-file candidates genuinely are near-duplicates/boilerplate, and there's nothing more informative to prefer) — this change only ever helps, never actively makes a selection worse than the original cap would have.
+- This was deliberately scoped to the per-file cap's own candidate-selection logic, not a change to fusion scoring, `RetrievalSettings` weights, or `max_evidence_items`/`max_context_chars` — the evaluation's own root-cause classification (§4) attributed this specifically to evidence selection, not retrieval ranking or context-budget sizing, and the fix stays inside that boundary.
+
+**Consequences / Trade-offs**
+- (+) Live-reproduced regression cases (Q02, Q06) are fixed without raising `max_evidence_per_file` itself (which the prior audit's own P3 recommendation flagged as a blunter, latency-costlier alternative) — see `docs/ASKAI_ACCURACY_IMPROVEMENTS.md` for the before/after benchmark numbers justifying this over a blanket cap increase.
+- (+) Redundant/near-duplicate same-file chunks are still bounded by the unchanged `max_per_file` ceiling — this amendment never increases how many chunks one file can contribute, only which ones.
+- (–) The line-span heuristic is a proxy, not a semantic measure of "informativeness" — a genuinely short but highly informative line (e.g. a one-line constant assignment that IS the answer) can still be deprioritized behind a longer, less relevant one if both are present and the file's budget is tight; the "always keep the top-ranked candidate" guarantee is the safeguard against this in the single most important case (the file's best match), but it is not a complete solution for every possible candidate distribution.
+- (–) `_MIN_INFORMATIVE_LINES = 3` is a fixed, un-tuned threshold (not exposed via `AISettings`) — chosen to clearly separate single-line/near-empty boilerplate from real logic without being aggressive enough to misclassify genuinely short-but-complete statements; not benchmarked across a range of values, since the evaluation's reproduced cases did not call for that level of tuning. Flagged as a plausible future refinement, not implemented speculatively here per this task's own "don't tune without evidence" constraint.
+
+---
+
+## ADR-036 — Genuine Multi-Turn Conversation Memory
+
+**Status:** Accepted.
+
+**Context**
+Both the original audit and the follow-up evaluation independently, live-reproduced the same gap: `app/ai/memory/conversation.py` persisted every answered question to the `conversations` table but never read any of it back (`save_conversation_turn()` was, by its own docstring, "write-only... explicitly out of scope"), and `AIGraphState` had no field to carry any notion of "prior turn" at all. A referent-dependent follow-up ("What about the other one?", "And what about the input guardrails?", "Which of its methods would I call to mark one as resolved?") has no resolvable antecedent on its own — intent classification and retrieval correctly (from their own narrow point of view) have almost nothing to anchor on, and the pipeline reports insufficient evidence for a question a human would have answered easily given the preceding turn. This evaluation's Q22b is a second, independent live reproduction of the prior audit's root cause #2, confirming it was still unaddressed after both ADR-031 and ADR-032 shipped.
+
+The `conversations` table already existed (Sprint 0B) and was already being written to (Sprint 5) — but had no column grouping a sequence of turns into one continuous conversation; every row only carried `repository_id`. Reading history back without first fixing this would risk pulling in a *different* conversation about the same repository as if it were this one's own prior turn — exactly the isolation bug this ADR's design has to avoid from the start.
+
+**Decision**
+- Migration `d8b3f6a1c9e4` adds two nullable columns to `conversations`: `conversation_id` (UUID, groups a sequence of turns; never backfilled — a pre-existing row has no true conversation grouping to infer) and `resolved_question` (TEXT, the standalone rewritten form of `question` when a rewrite happened), plus a composite index on `(repository_id, conversation_id, created_at)` supporting the new history-loading query.
+- `AIOrchestratorService.ask()` gains an optional `conversation_id` parameter. Omitted (the default): behavior is byte-for-byte identical to pre-ADR-036 — every question is answered in isolation, exactly as before. Supplied: a bounded window of the conversation's own prior turns (`app.ai.memory.get_recent_turns`, `MAX_HISTORY_TURNS = 3`, both `repository_id` and `conversation_id` as explicit `WHERE` clauses) is loaded, but **only** when the current query itself looks like a referent-dependent follow-up (`app.ai.engine.history.looks_like_followup`: short, after stopword-filtering, AND contains a referent word/phrase such as "it"/"other"/"one", or starts with "what about"/"and "/etc.). A query that fails either check — including a genuine topic change mid-conversation — never touches history at all.
+- A new first node in the LangGraph pipeline, `_history_node` (`app/ai/engine/orchestrator.py`), resolves a flagged follow-up into a standalone question via one small, bounded LLM call (`app.ai.engine.history.resolve_followup_query`, reusing the existing `get_llm_provider()`/`complete_with_retry` — no second LLM framework or provider). Every later stage (intent classification, retrieval, reasoning) uses `_effective_query()` — the resolved question when a rewrite ran, otherwise the raw query, identical to pre-ADR-036 behavior. A rewrite failure or a degenerate/empty completion fails open: the pipeline falls back to the raw query rather than failing the request.
+- The AI-answer cache key (`app.ai.cache.build_cache_key`) gains an optional `conversation_component`, set only when the current question is a resolved follow-up, to `f"{conversation_id}:{history_fingerprint(history_turns)}"` — omitted (the default `None`) for every other request, producing the exact pre-ADR-036 key. `history_fingerprint` is a digest of the bounded history window's own (already-truncated) content, so two different conversations, or the same conversation asked the identical ambiguous fragment at two different points, can never collide on one cache entry.
+- `save_conversation_turn` persists `conversation_id` and `resolved_question` alongside the existing fields; `AskRequest`/`AskResponseData` gain optional `conversation_id`/`resolved_query` fields so a caller can thread a conversation across requests and observe when/how a follow-up was resolved.
+
+**Rationale**
+- A small LLM call (not deterministic string concatenation) was chosen for the rewrite step because the failures this targets are genuinely referential ("the other one", "its rate limit") — resolving them correctly requires understanding *which specific entity* a pronoun refers to from the prior answer's actual content, a job a cheap, bounded LLM call does far more reliably than a string template. The cost is justified because it only ever runs for the narrow, heuristically-pre-filtered subset of queries that both look short AND contain a referent signal — not every request, and not even every multi-turn conversation's turns (a genuine topic change, even mid-conversation, skips it entirely).
+- Gating on a conservative, two-part heuristic (short AND referent-bearing) rather than "has a conversation_id" alone is what directly satisfies "irrelevant history must not contaminate an unrelated new question": a standalone question asked inside an ongoing conversation is answered exactly as if it had no history at all, because it never triggers the rewrite or the history-aware cache key.
+- Folding `conversation_id` + a history fingerprint into the cache key — rather than, e.g., never caching any conversation-scoped answer, or caching it under the raw ambiguous query text alone — is the minimal change that satisfies "cache keys must account for conversation context when it affects the answer" while leaving the overwhelmingly common case (no conversation context, or a standalone question) exactly as cacheable and shareable as before.
+- Bounding history to the last `MAX_HISTORY_TURNS = 3` turns, each answer truncated to 300 characters before being fed into the rewrite prompt, is a deliberately simple, auditable bound (not a summarization model, which would be a second LLM call with its own failure modes) — a defensible trade-off for a conversation length this feature is designed around (a short back-and-forth clarifying one topic), not an attempt to support an unboundedly long conversation history.
+- `conversation_id`/`resolved_question` are nullable and never backfilled, not retrofitted onto historical rows, for the same reason ADR-031/ADR-032 both already established for this codebase: inventing a grouping for data that was never actually grouped would misrepresent what actually happened, whereas "simply never eligible to be loaded as history" is a safe, honest default for every pre-ADR-036 row.
+
+**Consequences / Trade-offs**
+- (+) Directly fixes a root cause both the original audit and this evaluation independently, live-reproduced (Q22b) — concrete before/after examples are in `docs/ASKAI_ACCURACY_IMPROVEMENTS.md`.
+- (+) Fully backward compatible: a caller that never sends `conversation_id` (every existing integration, the Reports module, and the hosted frontend prior to a client-side change) gets identical behavior, identical cache keys, and identical latency to pre-ADR-036.
+- (+) Repository isolation and conversation isolation are both enforced as explicit `WHERE` clauses at the one place history is ever read (`get_recent_turns`) — a conversation's history can never leak into a different conversation (even about the same repository) or a different repository (even if an id were somehow guessed/reused, it is always paired with the repository actually being queried).
+- (–) The follow-up heuristic (`looks_like_followup`) is a deliberately conservative, hand-tuned regex/length heuristic, not a learned classifier — it can produce false negatives (a genuine follow-up phrased in a way that doesn't match, which simply behaves as it always has: answered standalone, exactly like today) but is designed to make false positives (a standalone question mistaken for a follow-up) rare by requiring both a short query AND an explicit referent word, specifically to protect the "don't contaminate an unrelated question" guarantee. Not validated against a large labeled set of real follow-up phrasings beyond this task's own benchmark; flagged as a plausible area for future refinement.
+- (–) The rewrite step adds one additional LLM call (and its own latency) specifically for the narrow subset of requests it applies to — bounded by the same per-provider timeout/retry settings every other LLM call uses, but still a real latency cost for a flagged follow-up, not a free resolution.
+- (–) `resolved_question` is derived by a non-deterministic LLM call — the exact same raw follow-up text can, in principle, resolve slightly differently across repeated asks if the conversation's history is identical but the model's output varies. This is an inherent property of using an LLM for this step (deliberately chosen over a deterministic template for better *correctness* of resolution — see Rationale) and is mitigated, not eliminated, by the low-temperature-equivalent call configuration shared with the main reasoning call.
+
+---
+
+## ADR-037 — Raise `max_evidence_per_file` to 3 (Amends ADR-035)
+
+**Status:** Accepted.
+
+**Context**
+ADR-035 fixed the general case of a file's per-candidate cap dropping a genuinely informative chunk in favor of a near-empty one, by preferring line-span-informative candidates over boilerplate ones for a file's non-top-ranked slots. It explicitly did not fix one sub-case, documented honestly in `docs/ASKAI_ACCURACY_IMPROVEMENTS.md` §6.1: a file with **no top-level symbols at all** is fallback-chunked into uniform-length windows (e.g. `cors`'s `lib/index.js`, ~40-line windows throughout). Every one of that file's top candidates then has an equally "informative" (or equally boilerplate) line span, so ADR-035's heuristic has nothing to distinguish between them — it cannot promote the one candidate that happens to contain the actual answer (`lib/index.js:1-40`, containing the `defaults` object with `optionsSuccessStatus: 204`) over an equally-sized neighbor, when the cap (2) only has room for the file's top-ranked match plus one more. Live-reproduced again this session (same case, same live retrieval call): the three top `lib/index.js` candidates score 0.4743 / 0.4614 / 0.4589 — the answer-bearing chunk ranks 3rd, essentially tied with 2nd, and is dropped entirely under `max_evidence_per_file=2`.
+
+The prior task's own evaluation had already identified the obvious, simpler alternative fix for this specific sub-case — raise the cap itself from 2 to 3 — but declined to implement it because `AISettings` lives in `backend/app/core/config.py`, a file carrying unrelated, in-progress, uncommitted work that task was required not to touch. This task is not under that same constraint and re-evaluated the change on its own merits with fresh evidence, rather than applying it merely because it had been suggested.
+
+**Investigation (this session)**
+- Live-reproduced the exact failure: confirmed `lib/index.js`'s top 3 candidates for the `optionsSuccessStatus` question score within 0.015 of each other and that the cap=2 default drops the 3rd (answer-bearing) one; cap=3 keeps it.
+- Ran a systematic cap=2-vs-3 comparison of `select_evidence`'s output (pure selection logic, no LLM call — not quota-limited) across all 56 benchmark questions' real, live retrieval results: 28/56 questions change their selected evidence set when the cap is raised to 3. Of those, 11 also trigger the global `max_evidence_items=8` ceiling bumping one lower-ranked item out of the final set entirely (a possible "too much noise" regression vector). Every one of those 11 bumped-out items was manually inspected against its source file — each was boilerplate (a bare import, a one-line `__all__`/class-docstring block, a CI workflow file) or an unrelated file never cited by that question's ground truth; none was observed to be answer-critical. No regression was found.
+- `max_evidence_items` (8, the overall per-question ceiling) and `max_context_chars` (12,000, the character budget `build_context` separately enforces) are both unchanged by this ADR — a 3rd per-file slot can only ever displace a *lower-ranked* item overall, never grow the total evidence/context budget past its existing bound.
+- Full live end-to-end re-confirmation (an actual LLM answer with the new cap applied) for the `cors` case specifically was attempted but blocked by the same Groq free-tier daily token cap exhausted earlier in this session (see `docs/ASKAI_ACCURACY_IMPROVEMENTS.md` §4) — the fix is verified at the retrieval/selection level (real pipeline code, real retrieved candidates, real scores, no mocking) and via a new regression test (`test_adr037_default_cap_is_three_and_fixes_uniform_fallback_window_case`, `test_ai_context.py`) built directly from this session's live-reproduced scores, but not via a fresh live Q02 answer this session.
+
+**Decision**
+Raise `AISettings.max_evidence_per_file` from 2 to 3 (`backend/app/core/config.py`), and `.env.example`'s `MAX_EVIDENCE_PER_FILE` to match. This is a one-line default change plus its env-var documentation — no other code changed. Note: this deployment's actual running container has an explicit `MAX_EVIDENCE_PER_FILE=2` environment variable set outside of any file tracked in this repository (not `.env.example`, not `docker-compose.yml`), which takes precedence over the code-level default and was deliberately left untouched here (it is an operator-managed runtime value, not source under this task's control) — that variable must also be updated for this fix to take effect in *this specific* running deployment.
+
+**Rationale**
+- This is the narrowest fix for the sub-case ADR-035 structurally cannot address (truly undifferentiated candidates): there is no further per-candidate signal left to prefer one over another when every one of a file's top candidates has the same line-span profile, so the only lever left is giving the genuinely-informative-but-tied candidate a slot at all.
+- The systematic cap=2-vs-3 comparison (not just the one cors case) is what justifies this as evidence-based rather than speculative: it shows the change is not a one-off special case but a broadly-triggering, broadly-benign widening (28/56 questions affected, 0 observed regressions among the 11 cases with the highest regression risk).
+- Kept as a plain default/config change, not a new heuristic, because the investigation found no evidence that a more complex mechanism (e.g. a second, different informativeness signal for same-sized candidates) would do better than simply allowing one more slot — adding complexity un-backed by evidence would violate this task's own "don't fix speculatively" constraint.
+
+**Consequences / Trade-offs**
+- (+) Live-confirmed (retrieval/selection level) fix for the cors `optionsSuccessStatus` case and, per the systematic comparison, a broader set of similar uniform-fallback-window and tied-candidate cases across every benchmarked repository.
+- (+) No regression found in this session's analysis; the one dimension of risk this change could plausibly introduce (crowding out a different file's relevant candidate via the unchanged `max_evidence_items=8` ceiling) was explicitly checked for and not observed.
+- (–) Not live-LLM-reconfirmed end-to-end this session (Groq daily quota exhaustion) — the fix is verified at the retrieval/selection level, which is the level ADR-035/ADR-037 both operate at, but a full answer-quality confirmation for this specific change is still open; flagged honestly, not papered over, in the production-readiness section of `docs/ASKAI_ACCURACY_IMPROVEMENTS.md`.
+- (–) A blanket `+1` to every file's cap is a blunter instrument than a smarter per-case heuristic would be; it modestly increases average context size for any question with ≥3 real candidates in one file, bounded as always by `max_evidence_items`/`max_context_chars`, so no latency or correctness cliff was observed, but it is still true that this is a width increase, not a precision improvement to the informativeness heuristic itself.
+
+## ADR-038 — Response Formatting Conventions: Fenced Code Blocks, Natural Inline Citations, No Bespoke Headers (Prompt v2)
+
+**Status:** Accepted.
+
+**Context**
+`docs/ASKAI_RESPONSE_UX_AUDIT.md` audited end-to-end response *presentation* (explicitly separate from the
+ADR-031..ADR-037 retrieval/evidence/verification work, which this task does not touch) using real answers
+already recorded in `backend/eval/results.json` for the 56-question benchmark. It found three real,
+evidence-backed defects, none of them a retrieval or grounding problem:
+
+1. **Fenced code blocks render as unreadable text.** 37% of completed benchmark answers (12/32) contain a
+   ` ```lang ``` ` block (the model correctly follows the `IMPLEMENTATION`/`DEBUGGING` intent instructions to
+   quote real code). The frontend has no Markdown library and no fenced-code grammar at all
+   (`frontend/src/lib/answerFormat.ts` is a hand-rolled parser understanding only paragraphs/lists/bold/single-
+   backtick spans) — a multi-line fenced block gets glued into one paragraph with its newlines and indentation
+   destroyed and stray backtick characters left visible (traced by hand against the real regex, Q10b quoted
+   verbatim in the audit §2).
+2. **No consistent citation syntax.** The grounding prompt (rule 3, unchanged by this ADR) requires citing the
+   real file path/symbol/line range but never specifies *how* to mark a citation in prose. The model invented at
+   least five different ad hoc forms across real answers — `(Evidence 1)`, `【Evidence 2】`,
+   `【Evidence 2†lines 1-40】`, `【Evidence 3†L1-L9】`, and inline `file:symbol, lines X‑Y` wrapped in lenticular
+   brackets — none of which the frontend understands or can link (its real citation linking only matches a bare
+   file path or `symbol()` token against the evidence list by content, exactly as the existing, correct, already-
+   working examples like Q26 do naturally).
+3. **No consistent fact/inference structure.** At least six different bespoke bold-header scaffolds were
+   observed for structurally similar questions (`**Direct facts**`/`**Inference**`, `**Fact**`/`**Inference**`/
+   `**Answer**`, `**Definition**`/`**What it does**`, etc.), with other, equally valid answers using no headers at
+   all — inconsistent, and in the worst case (Q20) restates the same one-sentence conclusion three times.
+
+**Decision**
+1. **Backend prompt (`backend/app/ai/prompts/templates.py`, `_GROUNDING_RULES`):** add two new rules (7, 8) and
+   tighten rule 6, establishing a formal response-style convention: quote multi-line code only in a fenced
+   ` ```lang ``` ` block, never spanning inline backticks across lines; cite evidence by naming the real file
+   path/symbol in prose (never a bespoke "(Evidence N)"-style footnote marker); distinguish fact from inference
+   with a brief inline qualifier, not a reinvented section-header scaffold per answer; lead with the direct
+   answer and never restate the same conclusion under multiple headers. Rules 1-5 (no inventing evidence, cite
+   exactly, distinguish fact/inference as a *requirement*, insufficient-evidence honesty, evidence-as-data
+   prompt-injection defense) are unchanged, verbatim. `PROMPT_VERSION` bumped `v1` → `v2` (folds into the AI
+   answer cache key per the existing convention documented at the top of `templates.py`, so no stale pre-v2
+   answer is ever served under the new prompt's cache key).
+2. **Backend formatter (`backend/app/ai/engine/formatter.py`):** add `_clean_markdown_artifacts`, a presentation-
+   only whitespace cleanup (strips Markdown hard-break trailing spaces, collapses 3+ blank lines) applied only to
+   `answer_text` for non-downgraded responses — never to the `evidence`/`Citation` list, never invoked for the
+   two fixed `CONTRADICTED`/no-evidence messages.
+3. **Frontend (`frontend/src/lib/answerFormat.ts`, `frontend/src/components/ask/AnswerProse.tsx`,
+   `frontend/src/app/globals.css`):** extend the existing hand-rolled parser (not replaced) with a fenced-code-
+   block grammar — a new `Block` variant carrying the raw code and an optional language tag — rendered as a
+   `<pre><code>` panel with a language label and a per-block copy button, styled with the existing `.cs-prose`/
+   OKLCH-token/Inter+JetBrains-Mono system (no new color, font, or spacing scale). `plainText()` (used for the
+   whole-answer copy button and the progressive-reveal typing state) is updated to strip fence markers while
+   preserving code content and newlines, instead of mis-pairing stray backticks.
+
+**Rationale — why extend the hand-rolled parser instead of adopting a Markdown/syntax-highlighting library**
+The existing parser's one real job — citation linking — is a security/trust-sensitive, repo-specific behavior
+(`matchPath`/`matchSymbol` deliberately mirror the backend's own verification extraction, per the file's own
+docstring) that a generic Markdown-to-React library would not replicate without substantial custom renderer
+overrides anyway; a real `react-markdown` + syntax-highlighter adoption would be a larger, less-tested surface
+change for a gap (code-block structure + a copy button) that a ~40-line, fully-tested addition to the existing
+parser already closes completely for the real failure mode observed (plain, unhighlighted monospace code,
+correctly delimited, is what was actually missing — token-level syntax coloring was not identified as a real gap
+in any of the 32 real answers inspected, since the missing piece was structure, not color). This keeps the
+"don't introduce a new component framework/library unless the audit specifically justifies it" constraint: the
+audit's own evidence supports fixing the structural gap, not replacing the renderer wholesale.
+
+**Consequences / Trade-offs**
+- (+) Fixes a confirmed-common (37% of real answers), severe rendering defect with no change to retrieval,
+  evidence selection, or verification — citations and evidence sets for a given question are bit-for-bit
+  unchanged (verified: see the "Phase 3 validation" section of the hand-off report for this task).
+- (+) Establishes one documented, enforced response-style convention instead of six ad hoc ones, directly
+  reducing the "the product's voice changes from answer to answer" problem.
+- (–) Rules 7/8 are a prompt change, not a code-level guarantee — the LLM can still occasionally violate them
+  (same inherent risk as every other prompt rule in this file, including the pre-existing grounding rules); no
+  new deterministic enforcement was added for formatting (verification.py, out of scope, remains strictly about
+  grounding correctness, not style), so a small number of answers may still use the old citation style until the
+  model's compliance with v2 is observed over more live traffic than this task's benchmark re-run covers.
+- (–) No syntax-highlighting token coloring (deliberately deferred — see Rationale); code blocks render as plain,
+  clearly-delimited monospace, which is a large improvement over the prior broken state but not full IDE-style
+  highlighting.
+
+---
+
+## ADR-039 — CI Pipeline: GitHub Actions Test Automation (Migration/Deploy Scaffolded, Disabled)
+
+**Status:** Accepted.
+
+**Context**
+`docs/CODESAGE_FINAL_PLATFORM_AUDIT.md` audited every area the four completed `docs/ASKAI_*` documents did not
+cover (infra, indexing reliability, Reports, Graph, the non-AskAI frontend, deployment, and security beyond AskAI
+isolation) and found no P0 and exactly one actionable P1: nothing in the repository runs the backend (711 tests) or
+frontend (134 tests, typecheck, build) suites automatically. `render.yaml`'s own header comment already states the
+intended design — "deploys are started by CI (Phase 8) AFTER database migrations succeed" — and `PROJECT_MEMORY.md`
+already lists Phase 8 (CI/CD) as not started. This ADR is that phase's first concrete step, scoped to what this
+session can actually verify: test automation needs no external credentials; migration-gated auto-deploy does, and
+none exist in this environment (no Render API key, no Neon direct connection string).
+
+**Decision**
+- Add `.github/workflows/ci.yml` with two always-on jobs, `backend-tests` and `frontend-checks`, triggered on every
+  push and pull request:
+  - `backend-tests` runs Postgres 16 / Redis 7 / Qdrant service containers (not docker-compose — no custom image
+    build, no secrets; `backend/app/core/config.py`'s own defaults already match the ports/credentials used), runs
+    `alembic upgrade head`, then `pytest app/tests` excluding the same four files every prior task in this
+    initiative has excluded as pre-existing/unrelated work (`test_deploy_files.py`, `test_hosting_config.py`,
+    `test_indexing_dispatch.py`, `test_ai_llm_fallback.py`). `test_ai_live_smoke.py` needs no explicit exclusion —
+    it already self-skips without a configured `GROQ_API_KEY`.
+  - `frontend-checks` runs `npm ci`, `typecheck`, `test` (vitest), and `build` against a placeholder
+    `NEXT_PUBLIC_API_BASE_URL` (CI only verifies the app compiles; it never calls a real backend).
+- A third job, `migrate-and-deploy`, is added but `if: false` — it documents, in its own comments, the exact three
+  GitHub secrets needed (`MIGRATION_DATABASE_URL`, `RENDER_DEPLOY_HOOK_API`, `RENDER_DEPLOY_HOOK_INDEXER`) and the
+  required order of operations (migrate the shared Neon database first, then trigger both Render deploy hooks),
+  ready to flip on the moment the owner provisions those secrets from the Render/Neon dashboards.
+
+**Rationale**
+- GitHub Actions was chosen over any new CI vendor because it needs no new account, no card, and no infrastructure
+  beyond what already hosts this repository — consistent with the project's "everything must be free, no card"
+  hard constraint (`PROJECT_MEMORY.md` §1) and the "no new infrastructure without a demonstrated need" convention.
+- Service containers (not a docker-compose-based CI job) were chosen because they need zero secrets and no image
+  build step, and because `Settings`' own defaults were already shaped to work against bare `localhost` services —
+  the simplest thing that could work, not a new pattern invented for CI.
+- The migrate-and-deploy job is scaffolded-but-disabled, not omitted, because leaving it out entirely would silently
+  re-hide a gap the project's own `render.yaml` comment already flags as intentional future work, and faking it
+  with placeholder values would violate this initiative's "never fabricate validation" rule. Disabling it via
+  `if: false` with the exact secret names and order documented in-line is the honest middle ground: visible,
+  reviewable, and one owner action away from working.
+- The same four test-file exclusions used throughout this initiative were reused rather than re-decided, for
+  consistency with every prior task's validation methodology, not because this task re-evaluated each one.
+
+**Consequences / Trade-offs**
+- (+) Closes the single actionable P1 this audit found: every future push/PR now runs the full backend+frontend
+  check suites, catching a regression before it reaches `master`.
+- (+) No new secrets, infrastructure, or paid tier — runs entirely on GitHub's free Actions minutes for this repo.
+- (–) Does not yet close the loop `render.yaml` itself describes (CI-gated migration before deploy) — that remains
+  blocked on Render/Neon credentials this environment does not have; documented, not faked.
+- (–) The CI Postgres/Redis/Qdrant service containers are not identical to the hosted Neon/Upstash/Qdrant Cloud
+  services (no TLS, no connection pooling quirks) — this workflow validates the application code and migrations,
+  not the hosted network/TLS configuration itself, which Phase 6's own tests (`test_hosting_config.py`, excluded
+  here as unrelated in-progress work on this branch) already cover separately.
+

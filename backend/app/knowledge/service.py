@@ -46,6 +46,7 @@ from app.knowledge.exceptions import EMBEDDING_ABORT_ERRORS
 from app.models.knowledge_chunk import KnowledgeChunk
 from app.models.knowledge_index_state import KnowledgeIndexState
 from app.repository import repository as repository_db
+from app.repository.utils import resolve_repository_file_path
 
 logger = logging.getLogger("codesage.knowledge.service")
 
@@ -67,6 +68,18 @@ logger = logging.getLogger("codesage.knowledge.service")
 # own (metadata-only) size cap, since this one bounds what reaches the
 # embedding model's memory budget specifically.
 _MAX_FILE_SIZE_FOR_EMBEDDING_BYTES = 512_000
+
+# ADR-032: cap on how much of a chunk's own text is persisted into
+# ``KnowledgeChunk.content`` for lexical full-text search. Chunking
+# (``chunking.py::MAX_CHUNK_CHARS`` = 3,500) already keeps the overwhelming
+# majority of chunks well under this, so the cap is deliberately set a good
+# margin above that rather than exactly at it — it only ever bites a
+# pathological chunk chunking itself failed to bound, not a normal one.
+# Truncating (rather than storing ``NULL``) keeps the already-chunked
+# window's leading text lexically searchable, mirroring the precedent in
+# ``retrieval/reranking.py::read_candidate_text``, which truncates the same
+# way rather than dropping a chunk's text entirely.
+_MAX_CHUNK_CONTENT_CHARS = 10_000
 
 
 def _is_excluded_from_knowledge_indexing(path: str) -> bool:
@@ -266,8 +279,15 @@ class KnowledgeService:
         chunking_ms_total = 0
 
         for file_row in batch:
+            absolute_path = resolve_repository_file_path(repository.local_path, file_row.path)
+            if absolute_path is None:
+                files_failed += 1
+                logger.warning(
+                    "Skipping knowledge indexing for '%s': path does not resolve inside the repository clone",
+                    file_row.path,
+                )
+                continue
             try:
-                absolute_path = Path(repository.local_path) / file_row.path
                 source_bytes = absolute_path.read_bytes()
             except (OSError, UnicodeDecodeError) as exc:
                 files_failed += 1
@@ -374,6 +394,7 @@ class KnowledgeService:
                         start_line=draft.start_line, end_line=draft.end_line, char_count=len(draft.text),
                         language=file_row.language, content_hash=draft.content_hash,
                         file_content_hash=item.file_hash, embedding_model_version=embedding_version,
+                        content=draft.text[:_MAX_CHUNK_CONTENT_CHARS],
                     )
                 )
                 points.append(

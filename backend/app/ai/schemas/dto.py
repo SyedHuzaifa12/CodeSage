@@ -22,6 +22,13 @@ class AskRequest(BaseModel):
 
     query: str = Field(..., min_length=1)
     options: Optional[AskOptions] = None
+    # ADR-036: omit on a conversation's first question; the response
+    # echoes back the (possibly server-generated) id to pass on
+    # follow-up turns. A caller that never sends this gets exactly the
+    # pre-ADR-036 behavior — every question is answered in isolation.
+    conversation_id: Optional[uuid.UUID] = Field(
+        default=None, description="Groups this question with prior turns in the same conversation, enabling follow-up resolution."
+    )
 
 
 class Citation(BaseModel):
@@ -53,6 +60,7 @@ class VerificationInfo(BaseModel):
 class StageLatency(BaseModel):
     """Per-stage timing breakdown, for observability (spec §11/§16)."""
 
+    history_ms: int = 0
     intent_ms: int = 0
     retrieval_ms: int = 0
     evidence_selection_ms: int = 0
@@ -89,3 +97,12 @@ class AskResponseData(BaseModel):
     relevant_symbols: list[str]
     verification: VerificationInfo
     metadata: AskMetadata
+    # ADR-036: present whenever conversation memory is in play (either the
+    # caller supplied one, or this is treated as the start of a new
+    # conversation) — pass it back on the next call to enable follow-up
+    # resolution. ``None`` only if conversation tracking couldn't be set
+    # up (never fails the request itself).
+    conversation_id: Optional[uuid.UUID] = None
+    # The standalone, resolved form of `query` actually used for
+    # retrieval/reasoning, only when it differs from `query` itself.
+    resolved_query: Optional[str] = None

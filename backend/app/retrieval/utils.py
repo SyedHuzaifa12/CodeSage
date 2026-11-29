@@ -22,7 +22,7 @@ _STOPWORDS = frozenset(
         "do", "does", "did", "doing", "done",
         "in", "on", "at", "of", "for", "to", "from", "with", "by", "about",
         "and", "or", "not", "no", "this", "that", "these", "those",
-        "it", "its", "there", "here", "should", "would", "could", "can",
+        "it", "its", "there", "here", "should", "would", "could", "can", "as",
         "implemented", "implement", "implements", "implementation",
         "related", "relate", "relates", "likely", "made", "make", "code",
     }
@@ -38,21 +38,37 @@ class QueryAnalysis:
     raw: str
     normalized: str
     identifier_tokens: list[str] = field(default_factory=list)
+    # ADR-034. A separate, larger, stopword-filtered token list for the
+    # ADR-032 chunk-content full-text search — see
+    # ``search_chunk_content_by_query``'s docstring for why this must be
+    # a different list from ``identifier_tokens`` (which is deliberately
+    # small/capped for the *symbol/file-name* lexical fan-out and is the
+    # wrong shape for an OR-combined content tsquery).
+    content_tokens: list[str] = field(default_factory=list)
 
 
-def analyze_query(query: str, max_tokens: int = 6) -> QueryAnalysis:
-    """Normalize a free-text query and extract candidate identifier tokens.
+def analyze_query(query: str, max_tokens: int = 6, max_content_tokens: int = 12) -> QueryAnalysis:
+    """Normalize a free-text query and extract candidate identifier/content tokens.
 
     The raw query (whitespace-collapsed) is what semantic search embeds
     — natural language works fine there. ``identifier_tokens`` is what
     lexical search runs against symbol/file names — a general sentence
     like "where is authentication implemented" is useless as an exact
     substring match, but the extracted token "authentication" is not.
+    ``content_tokens`` (ADR-034) is a separate, less restrictive list
+    used only for full-text search over persisted chunk *content*
+    (``search_chunk_content_by_query``): every non-stopword word is kept
+    (not just the first ``max_tokens`` identifier-shaped ones), so a
+    long natural-language question still contributes every one of its
+    meaningful words to that OR-combined query, not just whichever six
+    happened to look most identifier-like.
 
     Args:
         query: The raw user query.
         max_tokens: Maximum identifier tokens to return (bounds lexical
             search fan-out — see ``RetrievalSettings.lexical_tokens_per_query``).
+        max_content_tokens: Maximum content tokens to return (bounds the
+            chunk-content full-text query's own fan-out).
 
     Returns:
         The parsed query, or an all-empty analysis for blank input.
@@ -63,17 +79,30 @@ def analyze_query(query: str, max_tokens: int = 6) -> QueryAnalysis:
 
     seen: set[str] = set()
     tokens: list[str] = []
+    seen_content: set[str] = set()
+    content_tokens: list[str] = []
     for match in _TOKEN_PATTERN.finditer(normalized):
         word = match.group(0)
         lowered = word.lower()
+
+        if lowered not in _STOPWORDS and len(word) >= 2 and lowered not in seen_content:
+            seen_content.add(lowered)
+            if len(content_tokens) < max_content_tokens:
+                content_tokens.append(word)
+
+        # Deliberately never `break`s the loop once `tokens` (identifier
+        # tokens) hits its cap — doing so would also cut off
+        # `content_tokens` collection partway through the query, which
+        # is exactly the "long question gets silently truncated" bug
+        # this dual-token-list design exists to avoid. Each list is
+        # independently capped by its own `if` check instead.
         if len(word) < 3 or lowered in _STOPWORDS or lowered in seen:
             continue
         seen.add(lowered)
-        tokens.append(word)
-        if len(tokens) >= max_tokens:
-            break
+        if len(tokens) < max_tokens:
+            tokens.append(word)
 
-    return QueryAnalysis(raw=query, normalized=normalized, identifier_tokens=tokens)
+    return QueryAnalysis(raw=query, normalized=normalized, identifier_tokens=tokens, content_tokens=content_tokens)
 
 
 def cache_key(

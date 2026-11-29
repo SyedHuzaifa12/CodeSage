@@ -8,7 +8,9 @@ while still surfacing whatever citations *did* verify.
 """
 from __future__ import annotations
 
+import re
 import uuid
+from typing import Optional
 
 from app.ai.graph.state import EvidenceWithText, LLMAnswer
 from app.ai.schemas.dto import AskMetadata, AskResponseData, Citation, StageLatency, VerificationInfo
@@ -22,11 +24,36 @@ _CONTRADICTED_MESSAGE = (
     "or asking about a more specific file, symbol, or module."
 )
 
+_BLANK_RUN_RE = re.compile(r"\n{3,}")
+_TRAILING_WS_RE = re.compile(r"[ \t]+\n")
+
+
+def _clean_markdown_artifacts(text: str) -> str:
+    """Presentation-only whitespace cleanup of the raw LLM answer text (ASKAI_RESPONSE_UX_AUDIT §7, rec. 5).
+
+    Strictly cosmetic: never touches citations/evidence, never removes or
+    rewords any content. Two artifacts are common regardless of prompt
+    compliance:
+      * Markdown "hard break" trailing whitespace (one or more spaces/tabs
+        before a newline) — meaningless here since the client does not
+        render true two-space hard breaks, so it just leaves invisible
+        clutter in the raw string.
+      * Runs of 3+ blank lines, which some providers emit between
+        sections — collapsed to a single blank line (still preserves
+        paragraph breaks).
+    """
+    if not text:
+        return text
+    cleaned = _TRAILING_WS_RE.sub("\n", text)
+    cleaned = _BLANK_RUN_RE.sub("\n\n", cleaned)
+    return cleaned.strip()
+
 
 def format_response(
     *, repository_id: uuid.UUID, query: str, intent: QueryIntent, llm_answer: LLMAnswer,
     evidence: list[EvidenceWithText], verification: VerificationResult, retry_count: int, cache_hit: bool,
     stage_latency_ms: dict[str, int], retrieval_candidates: int,
+    conversation_id: Optional[uuid.UUID] = None, resolved_query: Optional[str] = None,
 ) -> AskResponseData:
     """Shape the final pipeline state into the stable API response contract.
 
@@ -51,6 +78,8 @@ def format_response(
         answer_text = _CONTRADICTED_MESSAGE
     elif verification.status == VerificationStatus.INSUFFICIENT_EVIDENCE and not answer_text:
         answer_text = _NO_EVIDENCE_MESSAGE
+    else:
+        answer_text = _clean_markdown_artifacts(answer_text)
 
     citations = [
         Citation(
@@ -72,6 +101,8 @@ def format_response(
         relevant_files=relevant_files,
         relevant_symbols=relevant_symbols,
         verification=VerificationInfo(status=verification.status.value, reasons=verification.reasons),
+        conversation_id=conversation_id,
+        resolved_query=resolved_query,
         metadata=AskMetadata(
             intent=intent.value,
             provider=llm_answer.get("provider", "") if llm_answer else "",
@@ -79,6 +110,7 @@ def format_response(
             cache_hit=cache_hit,
             retry_count=retry_count,
             stage_latency_ms=StageLatency(
+                history_ms=stage_latency_ms.get("history", 0),
                 intent_ms=stage_latency_ms.get("intent", 0),
                 retrieval_ms=stage_latency_ms.get("retrieval", 0),
                 evidence_selection_ms=stage_latency_ms.get("evidence_selection", 0),

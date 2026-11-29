@@ -67,6 +67,23 @@ class TestReadCandidateText:
         assert text is not None
         assert len(text) == 800
 
+    def test_windows_style_local_path_still_resolves(self, tmp_path: Path) -> None:
+        """ADR-031 regression: a `local_path` stored with Windows separators (written by a
+        process that once ran bare-metal on Windows) must still resolve on any OS — this is
+        the exact root cause the AskAI accuracy audit confirmed live (a correctly-retrieved
+        file silently became unreadable, degrading to a false "insufficient evidence" answer)."""
+        source_file = tmp_path / "lib" / "index.js"
+        source_file.parent.mkdir(parents=True)
+        source_file.write_text("module.exports = {};\nline2\nline3\n")
+        windows_style_local_path = str(tmp_path).replace("/", "\\")
+        repository = make_repository(windows_style_local_path)
+        candidate = Candidate(
+            dedup_key="a", repository_id=REPO_ID, file_id=uuid.uuid4(), file_path="lib/index.js",
+            start_line=1, end_line=2,
+        )
+        text = read_candidate_text(repository, candidate)
+        assert text == "module.exports = {};\nline2"
+
 
 class TestRerankingDisabledByDefault:
     def test_default_settings_have_reranking_disabled(self) -> None:

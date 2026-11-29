@@ -76,6 +76,30 @@ class TestBuildCacheKey:
         key_v2 = build_cache_key(**{**kwargs, "corpus_version": "v2"})
         assert key_v1 != key_v2
 
+    def test_omitted_conversation_component_matches_pre_adr034_key(self) -> None:
+        """ADR-036: a request with no conversation context must produce the exact pre-change key."""
+        kwargs = self._base_kwargs(REPO_A)
+        assert build_cache_key(**kwargs) == build_cache_key(**kwargs, conversation_component=None)
+
+    def test_conversation_component_changes_the_key(self) -> None:
+        kwargs = self._base_kwargs(REPO_A)
+        key_plain = build_cache_key(**kwargs)
+        key_with_conversation = build_cache_key(**kwargs, conversation_component="conv-1:fingerprint-a")
+        assert key_plain != key_with_conversation
+
+    def test_different_conversations_never_collide(self) -> None:
+        kwargs = self._base_kwargs(REPO_A)
+        key_1 = build_cache_key(**kwargs, conversation_component="conv-1:fingerprint-a")
+        key_2 = build_cache_key(**kwargs, conversation_component="conv-2:fingerprint-a")
+        assert key_1 != key_2
+
+    def test_same_conversation_different_history_never_collides(self) -> None:
+        """Same conversation id, same raw follow-up fragment, different point in the conversation (different history)."""
+        kwargs = self._base_kwargs(REPO_A)
+        key_early = build_cache_key(**kwargs, conversation_component="conv-1:fingerprint-a")
+        key_later = build_cache_key(**kwargs, conversation_component="conv-1:fingerprint-b")
+        assert key_early != key_later
+
 
 class TestAnswerCacheRoundTrip:
     async def test_write_then_read_round_trips(self) -> None:

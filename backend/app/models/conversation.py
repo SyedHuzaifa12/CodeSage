@@ -8,6 +8,11 @@ Sprint 5 (AI Engine) — additive, nullable columns on this
 already-existing-but-previously-unused table (see migration
 ``add_conversation_metadata``); a row written before Sprint 5 simply
 never existed, since nothing wrote to this table until now.
+
+``conversation_id``/``resolved_question`` were added by ADR-036 (multi-
+turn conversation memory) — see migration
+``d8b3f6a1c9e4_add_conversation_grouping_and_resolved_question`` for why
+both are nullable and never backfilled.
 """
 from __future__ import annotations
 
@@ -46,8 +51,15 @@ class Conversation(Base, TimestampMixin):
     repository_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("repositories.id", ondelete="CASCADE"), nullable=False, index=True
     )
+    # Groups a sequence of turns into one multi-turn conversation (ADR-036).
+    # Nullable/un-backfilled by design — see the migration's docstring.
+    conversation_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), nullable=True)
     question: Mapped[str] = mapped_column(Text, nullable=False)
     answer: Mapped[str] = mapped_column(Text, nullable=False)
+    # The standalone, referent-resolved form of `question` actually used
+    # for retrieval/reasoning on this turn — only set when a rewrite
+    # happened (ADR-036); null means `question` already stood alone.
+    resolved_question: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     intent: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     verification_status: Mapped[Optional[str]] = mapped_column(String(24), nullable=True)
     total_latency_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
