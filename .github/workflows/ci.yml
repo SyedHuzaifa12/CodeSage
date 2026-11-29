@@ -114,7 +114,7 @@ jobs:
   migrate-and-deploy:
     needs: [backend-tests, frontend-checks]
     runs-on: ubuntu-latest
-    if: false
+    if: github.ref == 'refs/heads/master'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
