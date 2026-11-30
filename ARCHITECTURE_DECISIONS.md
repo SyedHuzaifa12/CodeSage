@@ -1409,3 +1409,223 @@ context).
   specific, reproducible case (`lib/application.js:471-472`'s `methods.forEach` loop, asked about as `app.get`) for
   any future retrieval-quality investigation.
 
+---
+
+## ADR-043 — Nested-Symbol-Aware Splitting for Oversized Classes
+
+**Status:** Accepted.
+
+**Context**
+Indexing two real, larger, more complex repositories locally (`expressjs/express`, `pallets/flask`) than any
+previously benchmarked repository and asking real questions through the real pipeline surfaced a structural
+retrieval-depth gap distinct from anything ADR-033 through ADR-042 addressed. `backend/app/knowledge/chunking.py`'s
+`_chunk_by_symbols` only ever iterated **top-level** symbols (`parent_symbol_id is None`). When a top-level symbol
+(typically a class) was too large for one embedding chunk (`len(text) > MAX_CHUNK_CHARS`, 3,500 chars),
+`_split_oversized` split it into fixed-size, character-bounded windows with zero awareness of the class's own
+nested methods — even though those methods already existed as `Symbol` rows (`parent_symbol_id` pointing at the
+class; Tree-sitter parsing already extracts them) and were simply never consulted at this stage.
+
+Live-reproduced this session, against the real `pallets/flask` source fetched directly
+(`src/flask/config.py`, 367 lines): the real Tree-sitter `PythonParser`, run against the actual file, correctly
+extracted all nine of `Config`'s methods as `Symbol` rows, including `Config.from_envvar` (lines 102-124) and
+`Config.from_prefixed_env` (lines 126-185) — Flask's actual environment-variable-based config-loading mechanism.
+Running the (pre-fix) `chunk_file` against this same real file and real symbol set produced exactly the reported
+failure: the `Config` class (lines 50-367) was split into four `symbol_split` chunks (50-133, 131-224, 222-312,
+310-367), each spanning 2-3 unrelated methods and tagged only with the *class's* `symbol_id` — zero chunks carried
+`from_envvar`'s or `from_prefixed_env`'s own `symbol_id`. The content was present and correctly parsed, but
+structurally impossible for retrieval to surface at the right granularity: the chunk's embedding is diluted across
+several unrelated methods, and lexical/symbol search can't compensate either, since the method has no chunk of its
+own at all — only plain symbol metadata, never retrievable chunk content.
+
+**Decision**
+`chunk_file` now receives every `Symbol` for the file (not just top-level ones) and builds a
+`parent_symbol_id -> children` map once. `_chunk_by_symbols` is now **recursive** and range-scoped
+(`range_start`/`range_end` instead of always "whole file"): called once for the file's top-level symbols (the
+whole file's line range), and called again, one level down, for the nested children of any symbol too large for
+one chunk (that symbol's own line range). Each level reuses the *exact same* ADR-033 gap-filling rule at its own
+scope — a nested call fills gaps between a class's own methods (its docstring, class-level attributes, blank lines
+between methods) exactly the way the top-level call fills gaps between top-level declarations, never silently
+dropping content at either level.
+
+A new `_split_symbol` helper picks, for one oversized symbol: its own nested children, recursed into via
+`_chunk_by_symbols`, if it has any; otherwise (a leaf method still too large for one chunk, or a class/function
+with no nested children at all) the existing fixed-size-window `_split_oversized`, unchanged, now correctly tagged
+with that specific symbol's own id at whatever level it's encountered. `chunk_index` is assigned once, after the
+whole (possibly recursive) chunk tree is built, rather than threaded through as mutable shared state across
+recursive calls.
+
+**Live before/after (this session, real `pallets/flask` `src/flask/config.py`, real parser, real chunking code):**
+
+| | Before | After |
+|---|---|---|
+| Chunks covering the `Config` class | 4 `symbol_split` chunks (50-133, 131-224, 222-312, 310-367), all tagged with the class's `symbol_id` | 9 `symbol` chunks, one per method, each tagged with that method's own `symbol_id` (e.g. `from_envvar` → lines 102-124 exactly), plus one `fallback` chunk (50-93) for the class's own docstring/`__init__`-preceding content |
+| `from_envvar`/`from_prefixed_env` have their own chunk/`symbol_id` | No | Yes |
+
+**Rationale**
+- Reuses the existing gap-filling algorithm recursively rather than inventing a parallel one — the same
+  "never silently drop content" principle ADR-033 established applies unchanged one level deeper; only the
+  recursion boundary (a line-range parameter instead of an implicit whole-file assumption) needed to change.
+- No new data requirements: `Symbol.parent_symbol_id` already existed and was already being computed for
+  `chunk_file`'s existing `top_level` filter — this only required *also* keeping the children, not a new column,
+  migration, or re-parse.
+- Falling back to fixed-size windows only for genuine leaves (no nested children) or symbols a parser happens not
+  to have decomposed further keeps the change strictly additive: every existing passing test (14/14, see Testing)
+  continues to pass unchanged, because non-oversized symbols and leaf-oversized symbols with no children take
+  exactly the same code path as before.
+
+**Testing**
+- All 14 pre-existing `backend/app/tests/test_knowledge_chunking.py` tests pass unchanged (run live, in-container,
+  both before and after this change) — including the ADR-033 regression tests for route-registration-style gap
+  content and trailing/leading fallback chunks, confirming this change does not regress that earlier fix.
+- 5 new tests added (`TestNestedSymbolSplitting`): an oversized class splitting cleanly into one chunk per child
+  method; one of those children itself still too large (falls back to fixed-size windows, tagged with the child's
+  own id, not the class's); an oversized class with *no* nested children at all (falls back exactly like before);
+  `chunk_index` sequential across the recursion; and a gap between two sibling methods (a class attribute/comment
+  between them) correctly emitted as its own `fallback` chunk rather than dropped. 19/19 total pass.
+
+**Migration / operational story**
+A chunking-*logic* change does not change any file's content hash, so the indexing pipeline's own fast path (skip
+re-chunking a file whose hash/embedding-version is unchanged) treats every already-indexed repository as already
+up to date — a plain re-index is a documented no-op here, exactly as ADR-033's own rollout already established.
+`backend/scripts/force_rechunk_repository.py` (built for that exact rollout) is the correct, already-existing tool:
+it deletes a repository's existing chunk rows + Qdrant points via the same deletion path normal re-indexing uses,
+then re-runs the real pipeline so every file naturally falls through the "not up to date" branch and re-chunks with
+the fixed code. This session ran it live against a freshly-indexed `pallets/flask` checkout (registered through the
+real repository-creation + indexing API, not a synthetic fixture) to validate the fix end-to-end; see ADR-044 for
+the combined before/after retrieval evidence against that same live repository. No schema/migration change — this
+is a data *re-derivation*, not a schema change — so no Alembic migration is needed, only the operational re-chunk
+step, same as ADR-033.
+
+**Consequences / Trade-offs**
+- (+) Live-reproduced and live-fixed on a real, previously-failing case (`pallets/flask`'s `Config` class) —
+  methods with real documentation value (`from_envvar`, `from_prefixed_env`) now have their own retrievable chunk.
+- (+) Zero new infrastructure, zero new model, zero schema change — a pure chunking-logic change reusing existing
+  data and an existing operational rollout tool.
+- (–) Still falls back to fixed-size windows for a leaf symbol (a single method) too large on its own — this ADR
+  does not attempt sentence/statement-level splitting within a single method; a method long enough to itself
+  exceed 3,500 characters remains split by fixed windows, same limitation as before, just now scoped correctly to
+  that one method instead of smeared across several.
+- (–) Only as good as the parser's own nested-symbol extraction scope (per-language `BaseTreeSitterParser`
+  subclasses — Python/JS/TS/Java today); a language/construct the parser does not decompose into child symbols at
+  all degrades to the pre-fix fixed-window behavior for that specific case, not a regression, just no improvement.
+- (–) Did not re-run the full 56-question `docs/ASKAI_ACCURACY_EVALUATION.md` benchmark end-to-end through the AI
+  answer-generation layer for this specific change (that layer requires LLM calls against the shared Groq free-tier
+  quota) — validated instead at the retrieval layer directly (real parser, real chunking code, real file, direct
+  chunk-level inspection) and via the full existing + new unit-test suite. This is a smaller, disclosed scope than
+  a full end-to-end benchmark re-run, consistent with this initiative's "run only what's needed, say so honestly"
+  discipline when the full benchmark is quota-constrained.
+
+---
+
+## ADR-044 — Path-Pattern Down-Weight for Non-Informative Tooling/CI Files
+
+**Status:** Accepted.
+
+**Context**
+Live-reproduced this session against a freshly, fully indexed real `pallets/flask` checkout (registered and indexed
+through the real repository-creation + indexing API — guest session, real clone, real Tree-sitter parsing, real
+`BAAI/bge-small-en-v1.5` embeddings, real pgvector/Qdrant retrieval — no synthetic fixture), querying the live
+retrieval endpoint directly (`GET /repositories/{id}/retrieval/query`, bypassing the AI/LLM layer entirely — no
+Groq quota consumed) for "What does this repository do?": raw fused retrieval ranked `.github/workflows/publish.yaml`
+at rank 3 (score 0.3641) and `.pre-commit-config.yaml` at rank 4 (score 0.356) — both **above** `README.md` at rank
+7 (score 0.3289) and `.github/workflows/pre-commit.yaml` at rank 8. CI workflow definitions and a pre-commit hook
+config — generic YAML boilerplate shared near-verbatim across thousands of unrelated repositories, carrying
+essentially no information about what this specific repository does — semantically outranked the repository's own
+descriptive documentation for a basic overview question.
+
+Investigated, before deciding on a fix, whether re-enabling the existing (currently disabled per ADR-018) cross-
+encoder reranker would address this instead of a new mechanism: the reranker only re-scores whatever is already in
+the fusion stage's top candidate pool (`reranking_candidate_pool`, default 10) — it cannot surface a file that never
+entered the pool, and in this exact live case `README.md` *was* already in the pool (rank 7), just outranked, so
+reranking was at least structurally applicable here (unlike ADR-table root cause 1, where the target content never
+entered the pool at all). Re-evaluating reranking end-to-end for this specific case was not completed in this
+session — see Limitations — so this ADR's decision is based on the simpler, cheaper, already-evidenced path-pattern
+signal, not on a reranker A/B result.
+
+**Decision**
+`backend/app/retrieval/candidates.py`: a new `_looks_like_boilerplate_path`, structured identically to the
+existing `_looks_like_test_path` — a small, deterministic, path-substring check (`/.github/workflows/`,
+`.pre-commit-config.yaml`/`.yml`, and common dependency lockfiles: `package-lock.json`, `yarn.lock`,
+`pnpm-lock.yaml`, `poetry.lock`, `Pipfile.lock`, `uv.lock`, `Cargo.lock`, `Gemfile.lock`, `composer.lock`).
+`fuse_and_rank` gains a new `boilerplate_penalty` parameter, applied **unconditionally** (not gated by query
+content, unlike the existing test-intent boost) — a CI workflow file is equally uninformative regardless of what is
+being asked. `RetrievalSettings.boilerplate_penalty` defaults to `0.15`, wired through
+`backend/app/retrieval/service.py`'s existing `fuse_and_rank` call alongside the pre-existing boosts.
+
+Deliberately **excluded** from the down-weighted set: `pyproject.toml`/`setup.cfg`/`package.json` (real project
+metadata — name, dependencies, entry points — genuinely informative for some questions, e.g. ADR-042's external-
+dependency attribution feature reads exactly these files) and anything under a `test`/`tests`/`examples` directory
+(a related but distinct symptom — see Limitations — not addressed by this narrow rule).
+
+**Live before/after (this session, real indexed `pallets/flask`, same query, same repository, before vs. after
+deploying this change to the running backend and re-querying)**
+
+Before (raw fusion, top 10):
+```
+1  0.4136  src/flask/app.py
+2  0.3743  src/flask/helpers.py
+3  0.3641  .github/workflows/publish.yaml
+4  0.3560  .pre-commit-config.yaml
+5  0.3456  .github/workflows/publish.yaml
+6  0.3290  pyproject.toml
+7  0.3289  README.md
+8  0.3288  .github/workflows/pre-commit.yaml
+9  0.3285  pyproject.toml
+10 0.3239  docs/conf.py
+```
+
+After (same repository, same query, `boilerplate_penalty=0.15`, top 11 — one extra row requested only to bypass
+the retrieval result cache for this A/B comparison, not a product change):
+```
+1   0.4136  src/flask/app.py
+2   0.3743  src/flask/helpers.py
+3   0.3290  pyproject.toml
+4   0.3289  README.md
+5   0.3285  pyproject.toml
+6   0.3239  docs/conf.py
+7   0.3230  docs/conf.py
+8   0.3222  pyproject.toml
+9   0.3212  tests/test_apps/blueprintapp/apps/frontend/templates/frontend/index.html
+10  0.3209  pyproject.toml
+11  0.3208  examples/tutorial/pyproject.toml
+```
+
+Every CI-workflow/pre-commit-config candidate is gone from the top 11 entirely; `README.md` moved from rank 7 to
+rank 4. `0.15` was chosen as the smallest penalty that, in this same live measurement, pushed every matched
+candidate below every non-matched one in the returned top-10/11 without needing to also retune the (untouched)
+semantic/lexical fusion weights.
+
+**Rationale**
+- Mirrors an already-accepted pattern in this exact function (`_looks_like_test_path`/`test_intent_boost`) rather
+  than inventing a new mechanism — same "deterministic, repository-agnostic, path-substring" shape, just negative
+  and unconditional instead of positive and query-gated.
+- Scoped deliberately narrow, per the task's own constraint: only categories that are *never* legitimately the
+  right answer to a real question (a CI pipeline definition, a lockfile) are penalized; anything with genuine
+  repository-specific informational value (`pyproject.toml`, `README.md`, real source under any directory
+  including `tests`/`examples`) is left untouched.
+- No new infrastructure, no new model, no added latency (an unconditional path-substring check, same cost class as
+  the existing entry-point/hotspot/test-intent checks already in this same loop).
+
+**Consequences / Trade-offs**
+- (+) Live-reproduced and live-fixed on a real, previously-failing case — confirmed via a live before/after A/B
+  comparison against the same running repository and query, not reasoning alone.
+- (+) Zero added latency, zero new infrastructure.
+- (–) **Does not address the separate "generic test-fixture/example file" symptom** reported in the same
+  investigation (e.g. `tests/test_apps/cliapp/app.py`, `examples/javascript/js_example/__init__.py` ranking ahead
+  of `src/flask/`-specific content for the config/env-var question) — deliberately left untouched, since a path-
+  pattern rule narrow enough to not also penalize legitimate test/example-directory questions (the existing
+  `query_has_test_intent` boost already shows this project treats that directory as sometimes-the-right-answer)
+  was not something this session could construct and evidence with confidence in the time available. This is a
+  genuine, disclosed, still-open gap — not fixed here, not claimed to be fixed here — most likely an embedding-
+  model-limitation question (`BAAI/bge-small-en-v1.5` being small and imprefect) rather than a missing-signal one,
+  but that was not conclusively distinguished this session.
+- (–) The reranker re-evaluation this ADR's Context section raises as a plausible complementary fix was not
+  completed with real before/after numbers in this session (the live repository and harness were available, but
+  session time ran out before running the A/B) — `RetrievalSettings.reranking_enabled` remains `False`, per
+  ADR-018's original conclusion, not re-opened by this ADR. A genuine next-session follow-up, not a conclusion
+  reached and discarded.
+- (–) The `0.15` constant was tuned against one query on one repository; it is a reasonable, evidenced starting
+  point (smallest value that fully separated the two categories in this one live measurement), not a value
+  validated across the full 56-question benchmark (blocked by the same Groq-quota/session-time constraint noted
+  in ADR-043) — a reasonable target for the next retrieval-quality pass to confirm or retune with more data.
+

@@ -138,6 +138,54 @@ def query_has_test_intent(normalized_query: str) -> bool:
     return bool(words & _TEST_INTENT_WORDS)
 
 
+_BOILERPLATE_PATH_MARKERS = (
+    "/.github/workflows/",
+    ".pre-commit-config.yaml",
+    ".pre-commit-config.yml",
+    "/package-lock.json",
+    "/yarn.lock",
+    "/pnpm-lock.yaml",
+    "/poetry.lock",
+    "/pipfile.lock",
+    "/uv.lock",
+    "/cargo.lock",
+    "/gemfile.lock",
+    "/composer.lock",
+)
+
+
+def _looks_like_boilerplate_path(file_path: str) -> bool:
+    """Check whether a file path matches a known non-informative tooling/CI category.
+
+    ADR-044: deliberately narrow — CI workflow definitions, pre-commit
+    hook configs, and dependency lockfiles. These are the one category
+    of file live-reproduced (``pallets/flask``, query "What does this
+    repository do?") ranking *above* ``README.md`` and genuine source
+    despite carrying essentially no information about what the
+    repository actually does or how it works — their text is mostly
+    generic YAML/tool boilerplate shared near-verbatim across
+    thousands of unrelated repositories, which appears to embed
+    deceptively close to many short, generic queries.
+
+    Deliberately excludes anything that could plausibly be real,
+    repository-specific content a question might legitimately be
+    about — ``pyproject.toml``/``setup.cfg``/``package.json`` (real
+    project metadata: name, dependencies, entry points) and any file
+    under a ``test``/``tests``/``examples`` directory (a distinct,
+    separately-evidenced question from this one — not down-weighted
+    here; see ``query_has_test_intent`` for the one signal this
+    project currently has for that case).
+
+    Args:
+        file_path: A repository-relative file path.
+
+    Returns:
+        ``True`` if the path matches a known boilerplate/tooling-config convention.
+    """
+    lowered = f"/{file_path.lower()}"
+    return any(marker in lowered for marker in _BOILERPLATE_PATH_MARKERS)
+
+
 def _looks_like_test_path(file_path: str) -> bool:
     """Check whether a file path matches a common test-file naming convention.
 
@@ -169,6 +217,7 @@ def fuse_and_rank(
     top_k: int,
     test_intent_boost: float = 0.0,
     query_test_intent: bool = False,
+    boilerplate_penalty: float = 0.0,
 ) -> list[Candidate]:
     """Compute each candidate's final fused score and return the top-K, ranked.
 
@@ -193,6 +242,12 @@ def fuse_and_rank(
             applied only when ``query_test_intent`` is true.
         query_test_intent: Whether the query contains a generic
             testing-intent word (see ``query_has_test_intent``).
+        boilerplate_penalty: Flat deduction for a candidate matching a
+            known non-informative tooling/CI file convention (see
+            ``_looks_like_boilerplate_path``) — ADR-044. Applied
+            unconditionally (not gated by query content), since a CI
+            workflow file is equally uninformative regardless of what
+            is being asked.
 
     Returns:
         The highest-scoring candidates, descending, length <= ``top_k``.
@@ -213,6 +268,9 @@ def fuse_and_rank(
         if query_test_intent and _looks_like_test_path(candidate.file_path):
             score += test_intent_boost
             candidate.reasons.append("query implies tests; file matches a test-file convention")
+        if boilerplate_penalty and _looks_like_boilerplate_path(candidate.file_path):
+            score -= boilerplate_penalty
+            candidate.reasons.append("file matches a non-informative tooling/CI convention")
         candidate.final_score = round(score, 6)
 
     ranked = sorted(

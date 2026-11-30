@@ -145,6 +145,43 @@ class TestFuseAndRank:
         ranked = self._rank([test_file], test_intent_boost=0.2, query_test_intent=False)
         assert ranked[0].final_score == round(0.5 * 0.5, 6)
 
+    def test_boilerplate_penalty_applied_to_ci_workflow_file(self) -> None:
+        """ADR-044: a CI workflow definition must rank below real source for the same raw score."""
+        workflow = make_candidate("w", ".github/workflows/publish.yaml", semantic=0.7)
+        source = make_candidate("s", "src/app.py", semantic=0.7)
+        ranked = self._rank([workflow, source], boilerplate_penalty=0.15)
+        assert ranked[0].dedup_key == "s"
+        boosted = next(c for c in ranked if c.dedup_key == "w")
+        assert boosted.final_score == round(0.5 * 0.7 - 0.15, 6)
+        assert any("tooling/CI" in r for r in boosted.reasons)
+
+    def test_boilerplate_penalty_applied_to_pre_commit_config(self) -> None:
+        candidate = make_candidate("p", ".pre-commit-config.yaml", semantic=0.6)
+        ranked = self._rank([candidate], boilerplate_penalty=0.15)
+        assert ranked[0].final_score == round(0.5 * 0.6 - 0.15, 6)
+
+    def test_boilerplate_penalty_applied_to_lockfile(self) -> None:
+        candidate = make_candidate("l", "frontend/package-lock.json", semantic=0.6)
+        ranked = self._rank([candidate], boilerplate_penalty=0.15)
+        assert ranked[0].final_score == round(0.5 * 0.6 - 0.15, 6)
+
+    def test_boilerplate_penalty_not_applied_to_pyproject_toml(self) -> None:
+        """Deliberately excluded: real project metadata, not non-informative tooling boilerplate."""
+        candidate = make_candidate("pp", "pyproject.toml", semantic=0.6)
+        ranked = self._rank([candidate], boilerplate_penalty=0.15)
+        assert ranked[0].final_score == round(0.5 * 0.6, 6)
+
+    def test_boilerplate_penalty_not_applied_to_real_source_under_github_dir_name(self) -> None:
+        """Narrow substring match: only '/.github/workflows/', not any path merely containing 'github'."""
+        candidate = make_candidate("gh", "src/githubclient/api.py", semantic=0.6)
+        ranked = self._rank([candidate], boilerplate_penalty=0.15)
+        assert ranked[0].final_score == round(0.5 * 0.6, 6)
+
+    def test_boilerplate_penalty_zero_by_default_is_a_no_op(self) -> None:
+        candidate = make_candidate("w", ".github/workflows/publish.yaml", semantic=0.7)
+        ranked = self._rank([candidate])
+        assert ranked[0].final_score == round(0.5 * 0.7, 6)
+
 
 class TestQueryHasTestIntent:
     def test_detects_test_word(self) -> None:

@@ -150,6 +150,147 @@ class TestSymbolAwareChunking:
         assert covered == set(range(1, 21))
 
 
+class TestNestedSymbolSplitting:
+    """ADR-043: an oversized symbol splits along its own nested children first.
+
+    Reproduces the live-confirmed ``pallets/flask`` ``src/flask/config.py``
+    case: a large ``Config`` class whose child methods (already parsed
+    as ``Symbol`` rows with ``parent_symbol_id`` set) were previously
+    invisible to chunking — the class was blindly split into fixed-size
+    windows, each spanning 2-3 unrelated methods, none individually
+    retrievable by their own ``symbol_id``.
+    """
+
+    def _oversized_body(self, n_lines: int) -> str:
+        # Long enough lines that a handful of them alone exceed MAX_CHUNK_CHARS.
+        long_line = "x" * 200
+        return "\n".join([long_line] * n_lines)
+
+    def test_oversized_class_splits_by_child_methods(self) -> None:
+        # Class spans lines 1-50: a docstring/attrs preamble (1-4), then
+        # three methods, each individually small, but the class's own
+        # combined text exceeds MAX_CHUNK_CHARS.
+        lines: list[str] = []
+        lines += ["class Config:", "    \"\"\"docstring\"\"\"", "    DEBUG = False", ""]
+        method_spans: list[tuple[int, int]] = []
+        for _ in range(3):
+            start = len(lines) + 1
+            lines += [f"    def method_{start}(self):"] + [f"        x = {i}" for i in range(80)]
+            method_spans.append((start, len(lines)))
+        source = "\n".join(lines)
+
+        class_symbol = make_symbol(start_line=1, end_line=len(lines))
+        assert len(source) > MAX_CHUNK_CHARS  # the class itself is oversized
+        method_symbols = [make_symbol(start_line=s, end_line=e, parent=class_symbol.id) for s, e in method_spans]
+
+        chunks = chunk_file(source, [class_symbol, *method_symbols])
+
+        symbol_chunks = [c for c in chunks if c.chunk_type == "symbol"]
+        assert len(symbol_chunks) == 3
+        assert {c.symbol_id for c in symbol_chunks} == {str(m.id) for m in method_symbols}
+        for chunk, (start, end) in zip(symbol_chunks, method_spans):
+            assert chunk.start_line == start and chunk.end_line == end
+        # No chunk is tagged with the class's own symbol_id anymore —
+        # the class itself was too large and had children to split by.
+        assert all(c.symbol_id != str(class_symbol.id) for c in chunks)
+        # The preamble (docstring + class attribute, lines 1-4) is
+        # never silently dropped — same "never drop content" principle
+        # as ADR-033, one level deeper.
+        gap_chunks = [c for c in chunks if c.chunk_type == "fallback"]
+        assert any(c.start_line == 1 for c in gap_chunks)
+        # Full line coverage across the whole class span.
+        covered = {ln for c in chunks for ln in range(c.start_line, c.end_line + 1)}
+        assert covered == set(range(1, len(lines) + 1))
+
+    def test_oversized_leaf_child_still_falls_back_to_fixed_windows(self) -> None:
+        """One of the class's own methods is itself too large for a single chunk."""
+        lines = ["class Config:", "    \"\"\"doc\"\"\""]
+        small_start = len(lines) + 1
+        lines += ["    def small(self):", "        return 1"]
+        small_end = len(lines)
+
+        big_start = len(lines) + 1
+        lines += ["    def huge(self):"] + [f"        {'x' * 200}" for _ in range(30)]
+        big_end = len(lines)
+        source = "\n".join(lines)
+
+        class_symbol = make_symbol(start_line=1, end_line=len(lines))
+        assert len(source) > MAX_CHUNK_CHARS
+        small_symbol = make_symbol(start_line=small_start, end_line=small_end, parent=class_symbol.id)
+        huge_symbol = make_symbol(start_line=big_start, end_line=big_end, parent=class_symbol.id)
+        # The huge method's own text alone must exceed the cap, so it
+        # recurses into _split_symbol with no children of its own.
+        huge_text = "\n".join(lines[big_start - 1 : big_end])
+        assert len(huge_text) > MAX_CHUNK_CHARS
+
+        chunks = chunk_file(source, [class_symbol, small_symbol, huge_symbol])
+
+        small_chunks = [c for c in chunks if c.symbol_id == str(small_symbol.id)]
+        huge_chunks = [c for c in chunks if c.symbol_id == str(huge_symbol.id)]
+        assert len(small_chunks) == 1 and small_chunks[0].chunk_type == "symbol"
+        assert len(huge_chunks) > 1
+        assert all(c.chunk_type == "symbol_split" for c in huge_chunks)
+        assert all(len(c.text) <= MAX_CHUNK_CHARS for c in huge_chunks)
+        covered = {ln for c in chunks for ln in range(c.start_line, c.end_line + 1)}
+        assert covered == set(range(1, len(lines) + 1))
+
+    def test_oversized_class_with_no_children_falls_back_to_fixed_windows(self) -> None:
+        """A class with no nested symbols at all (parser found none) still gets split, not dropped."""
+        source = self._oversized_body(60)
+        class_symbol = make_symbol(start_line=1, end_line=60)
+        assert len(source) > MAX_CHUNK_CHARS
+
+        chunks = chunk_file(source, [class_symbol])
+
+        assert len(chunks) > 1
+        assert all(c.chunk_type == "symbol_split" for c in chunks)
+        assert all(c.symbol_id == str(class_symbol.id) for c in chunks)
+        covered = {ln for c in chunks for ln in range(c.start_line, c.end_line + 1)}
+        assert covered == set(range(1, 61))
+
+    def test_chunk_index_is_sequential_across_recursion(self) -> None:
+        lines = ["class Config:", "    \"\"\"doc\"\"\""]
+        method_spans: list[tuple[int, int]] = []
+        for _ in range(2):
+            start = len(lines) + 1
+            lines += [f"    def method_{start}(self):"] + [f"        x = {i}" for i in range(80)]
+            method_spans.append((start, len(lines)))
+        source = "\n".join(lines)
+        class_symbol = make_symbol(start_line=1, end_line=len(lines))
+        method_symbols = [make_symbol(start_line=s, end_line=e, parent=class_symbol.id) for s, e in method_spans]
+
+        chunks = chunk_file(source, [class_symbol, *method_symbols])
+
+        assert [c.chunk_index for c in chunks] == list(range(len(chunks)))
+
+    def test_gap_between_sibling_methods_becomes_a_fallback_chunk(self) -> None:
+        """ADR-033's gap-fill rule, one recursion level down: content BETWEEN two methods."""
+        lines = ["class Config:", "    \"\"\"doc\"\"\""]
+        first_start = len(lines) + 1
+        lines += ["    def first(self):"] + [f"        x = {i}" for i in range(150)]
+        first_end = len(lines)
+
+        lines += ["    # a comment between methods, not its own symbol", "    SOME_ATTR = 1"]
+
+        second_start = len(lines) + 1
+        lines += ["    def second(self):"] + [f"        y = {i}" for i in range(150)]
+        second_end = len(lines)
+        source = "\n".join(lines)
+
+        class_symbol = make_symbol(start_line=1, end_line=len(lines))
+        assert len(source) > MAX_CHUNK_CHARS
+        first_symbol = make_symbol(start_line=first_start, end_line=first_end, parent=class_symbol.id)
+        second_symbol = make_symbol(start_line=second_start, end_line=second_end, parent=class_symbol.id)
+
+        chunks = chunk_file(source, [class_symbol, first_symbol, second_symbol])
+
+        gap_chunks = [c for c in chunks if c.chunk_type == "fallback" and c.start_line == first_end + 1]
+        assert len(gap_chunks) == 1
+        assert "SOME_ATTR" in gap_chunks[0].text
+        covered = {ln for c in chunks for ln in range(c.start_line, c.end_line + 1)}
+        assert covered == set(range(1, len(lines) + 1))
+
+
 class TestFallbackChunking:
     def test_file_with_no_symbols_uses_fixed_size_windows(self) -> None:
         source = "\n".join(f"line{i}" for i in range(1, 101))

@@ -479,6 +479,19 @@ class RetrievalSettings(BaseSettings):
     # documented Sprint 4 evaluation gap without overfitting to it.
     test_intent_boost: float = 0.12
 
+    # ADR-044: a flat down-weight for files matching a known
+    # non-informative tooling/CI convention (CI workflow definitions,
+    # pre-commit configs, dependency lockfiles — see
+    # ``_looks_like_boilerplate_path``). Live-reproduced on
+    # ``pallets/flask``, "What does this repository do?": raw fusion
+    # ranked ``.github/workflows/publish.yaml`` (rank 3) and
+    # ``.pre-commit-config.yaml`` (rank 4) above ``README.md`` (rank
+    # 7) — 0.15 was the smallest value that, in that same live
+    # measurement, pushed every matched boilerplate file below every
+    # non-matched candidate in the returned top-10 without needing to
+    # also touch the (untouched) semantic/lexical weights.
+    boilerplate_penalty: float = 0.15
+
     cache_ttl_seconds: int = 300
     cache_enabled: bool = True
 
