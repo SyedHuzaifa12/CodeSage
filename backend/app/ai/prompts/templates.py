@@ -14,7 +14,7 @@ from app.ai.schemas.intent import QueryIntent
 if TYPE_CHECKING:
     from app.models.conversation import Conversation
 
-PROMPT_VERSION = "v2"
+PROMPT_VERSION = "v3"
 
 # ADR-036. A short, bounded prompt for the conversation-history rewrite
 # step (``app/ai/engine/history.py``) — intentionally NOT governed by
@@ -93,7 +93,21 @@ expression only.
    - Cite evidence by naming the real file path and/or `symbol()` in your own sentence, exactly as it appears in \
 the evidence block (per rule 3) — do not invent footnote-style markers such as "(Evidence 3)", "【Evidence \
 2†L1-L9】", or similar bracketed/numbered citation tags. The file path and symbol name are themselves the \
-citation; a bare numbered reference is meaningless to the reader and is never used."""
+citation; a bare numbered reference is meaningless to the reader and is never used.
+9. If an "[External Dependencies]" block is present, the question asks about functionality one of those EXACT \
+listed names provides, AND you have concrete evidence of delegation to it (e.g. a `require(...)`/`import` \
+statement naming it, visible in the evidence) — say so explicitly and name the dependency, e.g. "This is \
+implemented by the `router` package, an external dependency (see `require('router')` in <file>), not by this \
+repository's own source" — instead of a generic "the evidence doesn't show this" answer. Never name a package \
+that is NOT one of the exact names in that list (this includes never naming the repository's own package — a \
+project cannot be its own external dependency) and never guess which dependency is responsible without that \
+concrete evidence of delegation; a repository's own code can define a method dynamically (e.g. a loop assigning \
+several similarly-named properties) without that method's literal name appearing anywhere in the source, which \
+is a DIFFERENT situation from true external delegation — when you cannot find concrete delegation evidence, say \
+the evidence is insufficient (rule 4) rather than guessing an external cause. This is still rule 1/4's honesty \
+requirement, just phrased precisely: naming a declared dependency with real supporting evidence is not inventing \
+a file or symbol that doesn't exist; naming one without that evidence is exactly the kind of invention rule 1 \
+forbids."""
 
 _INTENT_INSTRUCTIONS: dict[QueryIntent, str] = {
     QueryIntent.ARCHITECTURE_OVERVIEW: "Synthesize the evidence across all provided files into a coherent "

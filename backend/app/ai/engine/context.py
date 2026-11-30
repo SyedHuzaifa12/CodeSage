@@ -12,6 +12,9 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
+import json
+import re
+
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.graph.state import EvidenceWithText
@@ -20,9 +23,90 @@ from app.core.config import AISettings
 from app.models.repository import Repository
 from app.models.repository_intelligence import RepositoryIntelligence
 from app.retrieval.reranking import read_candidate_text_async
+from app.retrieval.repository import get_file_content_by_path
 from app.retrieval.schemas import EvidenceResult
 
 logger = logging.getLogger("codesage.ai.engine.context")
+
+# ADR-042. A question about "how does X work" can genuinely be asking about functionality this
+# repository doesn't implement itself at all -- it delegates to an external dependency (e.g. modern
+# Express's own routing internals live in the separate "router" npm package, not lib/router/, which
+# simply doesn't exist in that repository's own source). Without knowing the declared dependency
+# list, the model has no way to distinguish "we failed to find this" from "this genuinely isn't part
+# of this repository" and can only ever say the former -- correct in spirit (never fabricate), but
+# needlessly vague versus the precise, more satisfying answer this list makes possible.
+_DEPENDENCY_MANIFEST_PATHS = ("package.json", "requirements.txt")
+_MAX_DEPENDENCIES_LISTED = 40  # a small, fixed context-budget cost regardless of how large the manifest is
+
+
+def _parse_declared_dependencies(path: str, content: str) -> list[str]:
+    """Extract a flat list of declared external dependency names from one manifest file's text.
+
+    Deliberately permissive: a manifest this small being slightly malformed (a stray trailing
+    comma some parsers tolerate, an unexpected encoding) should degrade to "no dependency context
+    this turn", never raise and break context construction for an otherwise-normal question.
+
+    Args:
+        path: Which of ``_DEPENDENCY_MANIFEST_PATHS`` this content came from (selects the format).
+        content: The manifest file's raw persisted text.
+
+    Returns:
+        Declared dependency names, deduplicated, in file order. Empty if the file couldn't be
+        parsed in the expected shape for its path.
+    """
+    try:
+        if path == "package.json":
+            data = json.loads(content)
+            names: list[str] = []
+            for section in ("dependencies", "devDependencies"):
+                names.extend(data.get(section, {}).keys())
+            return list(dict.fromkeys(names))  # de-dup, preserve first-seen order
+        if path == "requirements.txt":
+            names = []
+            for line in content.splitlines():
+                line = line.split("#", 1)[0].strip()
+                if not line or line.startswith("-"):
+                    continue
+                match = re.match(r"^[A-Za-z0-9_.-]+", line)
+                if match:
+                    names.append(match.group(0))
+            return list(dict.fromkeys(names))
+    except (json.JSONDecodeError, AttributeError, TypeError):
+        pass
+    return []
+
+
+async def _build_dependency_context_block(session: AsyncSession | None, repository: Repository) -> Optional[str]:
+    """Build the small "declared external dependencies" context block, if a manifest is indexed (ADR-042).
+
+    Args:
+        session: The active database session, or ``None`` to skip the lookup entirely (used only by
+            tests that construct the pipeline without a real session — production code always has one).
+        repository: The repository being asked about.
+
+    Returns:
+        A short, capped context block naming the repository's own declared dependencies, or
+        ``None`` if no recognized manifest file was found/parseable — the caller must treat this
+        as "say nothing", not an error.
+    """
+    if session is None:
+        return None
+    for path in _DEPENDENCY_MANIFEST_PATHS:
+        content = await get_file_content_by_path(session, repository.id, path)
+        if not content:
+            continue
+        names = _parse_declared_dependencies(path, content)
+        if not names:
+            continue
+        shown = names[:_MAX_DEPENDENCIES_LISTED]
+        suffix = f", and {len(names) - len(shown)} more" if len(names) > len(shown) else ""
+        return (
+            "[External Dependencies] This repository declares these external dependencies in "
+            f"{path} (their own implementation is NOT part of this repository's source and is never "
+            f"available as evidence — if asked about functionality one of these provides, say so by name "
+            f"instead of a generic insufficient-evidence answer): {', '.join(shown)}{suffix}."
+        )
+    return None
 
 # IMPLEMENTATION questions benefit from depth (multiple pieces of one
 # file's logic); every other intent benefits more from breadth across
@@ -201,6 +285,14 @@ async def build_context(
         )
         blocks.append(summary)
         remaining_budget -= len(summary)
+
+    # ADR-042: one cheap, small, fixed-size block regardless of intent -- any question type can
+    # legitimately turn out to be asking about an external dependency's functionality, not just
+    # ARCHITECTURE_OVERVIEW questions (see _build_dependency_context_block's own docstring).
+    dependency_block = await _build_dependency_context_block(session, repository)
+    if dependency_block is not None and remaining_budget > 0:
+        blocks.append(dependency_block)
+        remaining_budget -= len(dependency_block)
 
     for index, item in enumerate(evidence, start=1):
         if remaining_budget <= 0:

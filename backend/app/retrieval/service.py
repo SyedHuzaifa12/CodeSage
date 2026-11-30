@@ -188,6 +188,7 @@ class RetrievalService:
                 hotspot_boost=cfg.dependency_hotspot_boost, entry_point_paths=entry_point_paths,
                 hotspot_module_paths=hotspot_paths, top_k=rerank_pool_size,
                 test_intent_boost=cfg.test_intent_boost, query_test_intent=test_intent,
+                boilerplate_penalty=cfg.boilerplate_penalty,
             )
 
         with timer.stage("symbol_enrichment"):

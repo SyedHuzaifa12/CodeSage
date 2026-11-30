@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 
-from app.ai.engine.context import build_context, select_evidence
+from app.ai.engine.context import _parse_declared_dependencies, build_context, select_evidence
 from app.ai.schemas.intent import QueryIntent
 from app.core.config import Settings
 from app.db.postgres import check_postgres_connection, get_session_factory
@@ -272,3 +272,75 @@ class TestBuildContext:
             finally:
                 await repository_db.delete(session, repository)
                 await session.commit()
+
+
+class TestParseDeclaredDependencies:
+    """ADR-042: extracting a flat dependency-name list from a manifest file's raw text."""
+
+    def test_package_json_merges_dependencies_and_dev_dependencies(self) -> None:
+        content = '{"dependencies": {"accepts": "^2.0.0", "router": "^2.2.0"}, "devDependencies": {"mocha": "^10.0.0"}}'
+        assert _parse_declared_dependencies("package.json", content) == ["accepts", "router", "mocha"]
+
+    def test_package_json_deduplicates_preserving_first_seen_order(self) -> None:
+        content = '{"dependencies": {"a": "1"}, "devDependencies": {"a": "2", "b": "1"}}'
+        assert _parse_declared_dependencies("package.json", content) == ["a", "b"]
+
+    def test_malformed_package_json_degrades_to_empty_list_not_an_exception(self) -> None:
+        assert _parse_declared_dependencies("package.json", "{not valid json") == []
+
+    def test_package_json_with_no_dependency_sections_returns_empty_list(self) -> None:
+        assert _parse_declared_dependencies("package.json", '{"name": "x", "version": "1.0.0"}') == []
+
+    def test_requirements_txt_strips_version_specifiers_and_comments(self) -> None:
+        content = "fastapi>=0.100.0\n# a comment\nuvicorn[standard]==0.30.0\n\n-r requirements-base.txt\npytest\n"
+        assert _parse_declared_dependencies("requirements.txt", content) == ["fastapi", "uvicorn", "pytest"]
+
+    def test_unrecognized_path_returns_empty_list(self) -> None:
+        assert _parse_declared_dependencies("go.mod", "module example.com/x\n") == []
+
+
+@pytest.mark.asyncio
+class TestDependencyContextBlock:
+    """ADR-042: build_context names a declared external dependency instead of a vague "insufficient evidence"."""
+
+    async def _make_repository_with_manifest(self, session, path: str, content: str) -> Repository:
+        from app.models.file import File
+        from app.models.knowledge_chunk import KnowledgeChunk
+
+        repository = Repository(
+            id=uuid.uuid4(), name=f"adr042-deps-test-{uuid.uuid4().hex[:8]}",
+            local_path="/tmp/does-not-need-to-exist", status="ready", indexing_status="indexed",
+        )
+        session.add(repository)
+        file_row = File(id=uuid.uuid4(), repository_id=repository.id, path=path, language=None)
+        session.add(file_row)
+        await session.flush()
+        chunk = KnowledgeChunk(
+            id=uuid.uuid4(), repository_id=repository.id, file_id=file_row.id, chunk_index=0, chunk_type="fallback",
+            start_line=1, end_line=content.count("\n") + 1, char_count=len(content), language=None,
+            content_hash="x", file_content_hash="x", embedding_model_version="v1", content=content,
+        )
+        session.add(chunk)
+        await session.commit()
+        return repository
+
+    async def test_adds_dependency_block_when_package_json_is_indexed(self, infra) -> None:
+        from app.repository import repository as repository_db
+
+        async with get_session_factory()() as session:
+            manifest = '{"dependencies": {"router": "^2.2.0", "accepts": "^2.0.0"}}'
+            repository = await self._make_repository_with_manifest(session, "package.json", manifest)
+            try:
+                context_text, _ = await build_context(session, repository, [], QueryIntent.GENERAL, Settings().ai)
+                assert "External Dependencies" in context_text
+                assert "router" in context_text
+                assert "accepts" in context_text
+            finally:
+                await repository_db.delete(session, repository)
+                await session.commit()
+
+    async def test_no_dependency_block_when_no_manifest_is_indexed(self, infra, tmp_path: Path) -> None:
+        repository = Repository(id=REPO, name="r", local_path=str(tmp_path), status="ready")
+        async with get_session_factory()() as session:
+            context_text, _ = await build_context(session, repository, [], QueryIntent.GENERAL, Settings().ai)
+        assert "External Dependencies" not in context_text
