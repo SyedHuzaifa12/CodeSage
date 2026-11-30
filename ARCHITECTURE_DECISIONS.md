@@ -4,7 +4,7 @@ This document records the significant architectural decisions made for the CodeS
 
 These ADRs are binding for Version 1. They are the canonical source of truth alongside `CLAUDE.md`; where the `docs/` volumes disagree with an ADR here, the ADR wins.
 
-**Adding a new ADR:** append it at the end with the next sequential number, status `Proposed` until the user approves it, then `Accepted`. Never edit the *Decision* or *Rationale* of an existing accepted ADR — if a decision changes, write a new ADR that supersedes it and mark the old one `Superseded by ADR-XXX`. Do not do this unilaterally — architecture changes follow the Architecture-First Policy in `CLAUDE.md`.
+**Adding a new ADR:** append it at the end with the next sequential number, status `Proposed` until it is approved, then `Accepted`. Never edit the *Decision* or *Rationale* of an existing accepted ADR — if a decision changes, write a new ADR that supersedes it and mark the old one `Superseded by ADR-XXX`. Do not do this unilaterally — architecture changes follow the Architecture-First Policy in `CLAUDE.md`.
 
 ## Index
 
@@ -606,7 +606,7 @@ Spec §15 requires architecture diagrams generated "from actual repository struc
 **Status:** Accepted. (The Celery conflict this ADR flagged was subsequently taken to the project owner, who explicitly approved superseding ADR-011 — see **ADR-026**, which implements Celery on top of everything this ADR describes. Nothing in this ADR is reversed or reduced by that follow-up; it remains the accurate record of the non-Celery pass.)
 
 **Context**
-A performance/architecture overhaul of the indexing pipeline was requested, with four parts: (1) move indexing onto Celery, (2) broaden noise filtering, (3) optimize the parse/chunk/embed/upsert pipeline, (4) validate with real benchmarks and tests. Part (1) directly contradicts ADR-011 and ADR-015/016 (Celery explicitly, deliberately excluded from V1, with the stated revisit path being "the Architecture-First Policy conflict process," not a silent implementation) — per CLAUDE.md's Architecture-First Policy, that part was **not implemented**; it is flagged here and in the session's final report for explicit user approval, not built around. Everything else in the request is implementable without touching the frozen stack (ADR-011's own "no new infrastructure" framing anticipates exactly this: push correctness/perf as far as the single-process model allows first).
+A performance/architecture overhaul of the indexing pipeline was requested, with four parts: (1) move indexing onto Celery, (2) broaden noise filtering, (3) optimize the parse/chunk/embed/upsert pipeline, (4) validate with real benchmarks and tests. Part (1) directly contradicts ADR-011 and ADR-015/016 (Celery explicitly, deliberately excluded from V1, with the stated revisit path being "the Architecture-First Policy conflict process," not a silent implementation) — per CLAUDE.md's Architecture-First Policy, that part was **not implemented**; it is flagged here and in the indexing performance report for explicit approval, not built around. Everything else in the request is implementable without touching the frozen stack (ADR-011's own "no new infrastructure" framing anticipates exactly this: push correctness/perf as far as the single-process model allows first).
 
 **Decision**
 Within the existing `BackgroundTask` model:
@@ -622,10 +622,10 @@ Within the existing `BackgroundTask` model:
 - The embed-call sub-batching fix is included in this same ADR rather than filed separately because it was discovered *during* this pass's own live validation of the batching change it fixes — recording cause and fix together keeps the trade-off honest (batching has a real, caught failure mode, not an unqualified win).
 
 **Consequences / Trade-offs**
-- (+) Real, measured before/after numbers exist for this repository (see the session's final report) — this ADR intentionally does not restate them, to avoid the numbers going stale here while staying current in benchmark output.
+- (+) Real, measured before/after numbers exist for this repository (see the indexing performance report) — this ADR intentionally does not restate them, to avoid the numbers going stale here while staying current in benchmark output.
 - (+) Incremental re-indexing (content-hash fast path) continues to work correctly under batching — live-verified: an unmodified repository re-indexes in under a second with every file skipped as unchanged; a 2-file change re-indexes in a few seconds with exactly those files' chunks refreshed.
 - (–) Celery — the task's primary objective — remains unimplemented pending explicit user approval to supersede ADR-011/015/016. Indexing speed only improves as far as a single-process, single-worker model allows; cross-repository/cross-stage concurrency bounding (explicitly requested) is not meaningfully achievable without it. This is the first, cheapest-available win, not a replacement for that decision.
-- (–) Parsing-stage incremental skip (reusing a prior run's symbols/relationships for an unchanged file) was evaluated and **not implemented**: `relationships` rows aren't tied to an originating file id, so safely skipping re-parse of an unchanged file would either lose its edges from the graph or require a schema change (`relationships.source_file_id` or equivalent) — exactly the kind of persistent-schema change this session's own instructions say to stop and ask about rather than add silently. Flagged as the clearest next-step candidate, not solved here.
+- (–) Parsing-stage incremental skip (reusing a prior run's symbols/relationships for an unchanged file) was evaluated and **not implemented**: `relationships` rows aren't tied to an originating file id, so safely skipping re-parse of an unchanged file would either lose its edges from the graph or require a schema change (`relationships.source_file_id` or equivalent) — a persistent-schema change deliberately deferred to its own explicit decision rather than added silently. Flagged as the clearest next-step candidate, not solved here.
 - (–) Batch-level (not file-level) failure isolation during the embed/upsert step is a real, if narrow, regression in failure granularity versus the pre-pass per-file isolation — accepted as the cost of pooling calls across files; revisit if batch-level failures prove operationally disruptive at larger scale.
 
 ---
@@ -1016,15 +1016,15 @@ The `conversations` table already existed (Sprint 0B) and was already being writ
 **Status:** Accepted.
 
 **Context**
-ADR-035 fixed the general case of a file's per-candidate cap dropping a genuinely informative chunk in favor of a near-empty one, by preferring line-span-informative candidates over boilerplate ones for a file's non-top-ranked slots. It explicitly did not fix one sub-case, documented honestly in `docs/ASKAI_ACCURACY_IMPROVEMENTS.md` §6.1: a file with **no top-level symbols at all** is fallback-chunked into uniform-length windows (e.g. `cors`'s `lib/index.js`, ~40-line windows throughout). Every one of that file's top candidates then has an equally "informative" (or equally boilerplate) line span, so ADR-035's heuristic has nothing to distinguish between them — it cannot promote the one candidate that happens to contain the actual answer (`lib/index.js:1-40`, containing the `defaults` object with `optionsSuccessStatus: 204`) over an equally-sized neighbor, when the cap (2) only has room for the file's top-ranked match plus one more. Live-reproduced again this session (same case, same live retrieval call): the three top `lib/index.js` candidates score 0.4743 / 0.4614 / 0.4589 — the answer-bearing chunk ranks 3rd, essentially tied with 2nd, and is dropped entirely under `max_evidence_per_file=2`.
+ADR-035 fixed the general case of a file's per-candidate cap dropping a genuinely informative chunk in favor of a near-empty one, by preferring line-span-informative candidates over boilerplate ones for a file's non-top-ranked slots. It explicitly did not fix one sub-case, documented honestly in `docs/ASKAI_ACCURACY_IMPROVEMENTS.md` §6.1: a file with **no top-level symbols at all** is fallback-chunked into uniform-length windows (e.g. `cors`'s `lib/index.js`, ~40-line windows throughout). Every one of that file's top candidates then has an equally "informative" (or equally boilerplate) line span, so ADR-035's heuristic has nothing to distinguish between them — it cannot promote the one candidate that happens to contain the actual answer (`lib/index.js:1-40`, containing the `defaults` object with `optionsSuccessStatus: 204`) over an equally-sized neighbor, when the cap (2) only has room for the file's top-ranked match plus one more. Live-reproduced again this investigation (same case, same live retrieval call): the three top `lib/index.js` candidates score 0.4743 / 0.4614 / 0.4589 — the answer-bearing chunk ranks 3rd, essentially tied with 2nd, and is dropped entirely under `max_evidence_per_file=2`.
 
 The prior task's own evaluation had already identified the obvious, simpler alternative fix for this specific sub-case — raise the cap itself from 2 to 3 — but declined to implement it because `AISettings` lives in `backend/app/core/config.py`, a file carrying unrelated, in-progress, uncommitted work that task was required not to touch. This task is not under that same constraint and re-evaluated the change on its own merits with fresh evidence, rather than applying it merely because it had been suggested.
 
-**Investigation (this session)**
+**Investigation (this investigation)**
 - Live-reproduced the exact failure: confirmed `lib/index.js`'s top 3 candidates for the `optionsSuccessStatus` question score within 0.015 of each other and that the cap=2 default drops the 3rd (answer-bearing) one; cap=3 keeps it.
 - Ran a systematic cap=2-vs-3 comparison of `select_evidence`'s output (pure selection logic, no LLM call — not quota-limited) across all 56 benchmark questions' real, live retrieval results: 28/56 questions change their selected evidence set when the cap is raised to 3. Of those, 11 also trigger the global `max_evidence_items=8` ceiling bumping one lower-ranked item out of the final set entirely (a possible "too much noise" regression vector). Every one of those 11 bumped-out items was manually inspected against its source file — each was boilerplate (a bare import, a one-line `__all__`/class-docstring block, a CI workflow file) or an unrelated file never cited by that question's ground truth; none was observed to be answer-critical. No regression was found.
 - `max_evidence_items` (8, the overall per-question ceiling) and `max_context_chars` (12,000, the character budget `build_context` separately enforces) are both unchanged by this ADR — a 3rd per-file slot can only ever displace a *lower-ranked* item overall, never grow the total evidence/context budget past its existing bound.
-- Full live end-to-end re-confirmation (an actual LLM answer with the new cap applied) for the `cors` case specifically was attempted but blocked by the same Groq free-tier daily token cap exhausted earlier in this session (see `docs/ASKAI_ACCURACY_IMPROVEMENTS.md` §4) — the fix is verified at the retrieval/selection level (real pipeline code, real retrieved candidates, real scores, no mocking) and via a new regression test (`test_adr037_default_cap_is_three_and_fixes_uniform_fallback_window_case`, `test_ai_context.py`) built directly from this session's live-reproduced scores, but not via a fresh live Q02 answer this session.
+- Full live end-to-end re-confirmation (an actual LLM answer with the new cap applied) for the `cors` case specifically was attempted but blocked by the same Groq free-tier daily token cap exhausted earlier in this investigation (see `docs/ASKAI_ACCURACY_IMPROVEMENTS.md` §4) — the fix is verified at the retrieval/selection level (real pipeline code, real retrieved candidates, real scores, no mocking) and via a new regression test (`test_adr037_default_cap_is_three_and_fixes_uniform_fallback_window_case`, `test_ai_context.py`) built directly from this investigation's live-reproduced scores, but not via a fresh live Q02 answer this investigation.
 
 **Decision**
 Raise `AISettings.max_evidence_per_file` from 2 to 3 (`backend/app/core/config.py`), and `.env.example`'s `MAX_EVIDENCE_PER_FILE` to match. This is a one-line default change plus its env-var documentation — no other code changed. Note: this deployment's actual running container has an explicit `MAX_EVIDENCE_PER_FILE=2` environment variable set outside of any file tracked in this repository (not `.env.example`, not `docker-compose.yml`), which takes precedence over the code-level default and was deliberately left untouched here (it is an operator-managed runtime value, not source under this task's control) — that variable must also be updated for this fix to take effect in *this specific* running deployment.
@@ -1036,8 +1036,8 @@ Raise `AISettings.max_evidence_per_file` from 2 to 3 (`backend/app/core/config.p
 
 **Consequences / Trade-offs**
 - (+) Live-confirmed (retrieval/selection level) fix for the cors `optionsSuccessStatus` case and, per the systematic comparison, a broader set of similar uniform-fallback-window and tied-candidate cases across every benchmarked repository.
-- (+) No regression found in this session's analysis; the one dimension of risk this change could plausibly introduce (crowding out a different file's relevant candidate via the unchanged `max_evidence_items=8` ceiling) was explicitly checked for and not observed.
-- (–) Not live-LLM-reconfirmed end-to-end this session (Groq daily quota exhaustion) — the fix is verified at the retrieval/selection level, which is the level ADR-035/ADR-037 both operate at, but a full answer-quality confirmation for this specific change is still open; flagged honestly, not papered over, in the production-readiness section of `docs/ASKAI_ACCURACY_IMPROVEMENTS.md`.
+- (+) No regression found in this investigation's analysis; the one dimension of risk this change could plausibly introduce (crowding out a different file's relevant candidate via the unchanged `max_evidence_items=8` ceiling) was explicitly checked for and not observed.
+- (–) Not live-LLM-reconfirmed end-to-end this investigation (Groq daily quota exhaustion) — the fix is verified at the retrieval/selection level, which is the level ADR-035/ADR-037 both operate at, but a full answer-quality confirmation for this specific change is still open; flagged honestly, not papered over, in the production-readiness section of `docs/ASKAI_ACCURACY_IMPROVEMENTS.md`.
 - (–) A blanket `+1` to every file's cap is a blunter instrument than a smarter per-case heuristic would be; it modestly increases average context size for any question with ≥3 real candidates in one file, bounded as always by `max_evidence_items`/`max_context_chars`, so no latency or correctness cliff was observed, but it is still true that this is a width increase, not a precision improvement to the informativeness heuristic itself.
 
 ## ADR-038 — Response Formatting Conventions: Fenced Code Blocks, Natural Inline Citations, No Bespoke Headers (Prompt v2)
@@ -1237,7 +1237,7 @@ itself is unchanged — kept as the disk-only primitive the new function falls b
   local development (where disk access is free and the clone is always current) needs no behavior change.
 
 **Consequences / Trade-offs**
-- (+) Live-reproduced and live-fixed in this session: with a real indexed repository's local clone directory
+- (+) Live-reproduced and live-fixed in this investigation: with a real indexed repository's local clone directory
   hidden entirely (directly simulating the hosted api/indexer disk split), `AIOrchestratorService.ask()` now
   returns a correctly grounded, cited answer — before this fix, the same simulation reproduces exactly the
   reported production symptom (every candidate's text comes back empty).
@@ -1425,7 +1425,7 @@ retrieval-depth gap distinct from anything ADR-033 through ADR-042 addressed. `b
 nested methods — even though those methods already existed as `Symbol` rows (`parent_symbol_id` pointing at the
 class; Tree-sitter parsing already extracts them) and were simply never consulted at this stage.
 
-Live-reproduced this session, against the real `pallets/flask` source fetched directly
+Live-reproduced this investigation, against the real `pallets/flask` source fetched directly
 (`src/flask/config.py`, 367 lines): the real Tree-sitter `PythonParser`, run against the actual file, correctly
 extracted all nine of `Config`'s methods as `Symbol` rows, including `Config.from_envvar` (lines 102-124) and
 `Config.from_prefixed_env` (lines 126-185) — Flask's actual environment-variable-based config-loading mechanism.
@@ -1454,7 +1454,7 @@ with that specific symbol's own id at whatever level it's encountered. `chunk_in
 whole (possibly recursive) chunk tree is built, rather than threaded through as mutable shared state across
 recursive calls.
 
-**Live before/after (this session, real `pallets/flask` `src/flask/config.py`, real parser, real chunking code):**
+**Live before/after (this investigation, real `pallets/flask` `src/flask/config.py`, real parser, real chunking code):**
 
 | | Before | After |
 |---|---|---|
@@ -1490,7 +1490,7 @@ up to date — a plain re-index is a documented no-op here, exactly as ADR-033's
 `backend/scripts/force_rechunk_repository.py` (built for that exact rollout) is the correct, already-existing tool:
 it deletes a repository's existing chunk rows + Qdrant points via the same deletion path normal re-indexing uses,
 then re-runs the real pipeline so every file naturally falls through the "not up to date" branch and re-chunks with
-the fixed code. This session ran it live against a freshly-indexed `pallets/flask` checkout (registered through the
+the fixed code. This investigation ran it live against a freshly-indexed `pallets/flask` checkout (registered through the
 real repository-creation + indexing API, not a synthetic fixture) to validate the fix end-to-end; see ADR-044 for
 the combined before/after retrieval evidence against that same live repository. No schema/migration change — this
 is a data *re-derivation*, not a schema change — so no Alembic migration is needed, only the operational re-chunk
@@ -1522,7 +1522,7 @@ step, same as ADR-033.
 **Status:** Accepted.
 
 **Context**
-Live-reproduced this session against a freshly, fully indexed real `pallets/flask` checkout (registered and indexed
+Live-reproduced this investigation against a freshly, fully indexed real `pallets/flask` checkout (registered and indexed
 through the real repository-creation + indexing API — guest session, real clone, real Tree-sitter parsing, real
 `BAAI/bge-small-en-v1.5` embeddings, real pgvector/Qdrant retrieval — no synthetic fixture), querying the live
 retrieval endpoint directly (`GET /repositories/{id}/retrieval/query`, bypassing the AI/LLM layer entirely — no
@@ -1557,7 +1557,7 @@ metadata — name, dependencies, entry points — genuinely informative for some
 dependency attribution feature reads exactly these files) and anything under a `test`/`tests`/`examples` directory
 (a related but distinct symptom — see Limitations — not addressed by this narrow rule).
 
-**Live before/after (this session, real indexed `pallets/flask`, same query, same repository, before vs. after
+**Live before/after (this investigation, real indexed `pallets/flask`, same query, same repository, before vs. after
 deploying this change to the running backend and re-querying)**
 
 Before (raw fusion, top 10):
@@ -1615,12 +1615,12 @@ semantic/lexical fusion weights.
   of `src/flask/`-specific content for the config/env-var question) — deliberately left untouched, since a path-
   pattern rule narrow enough to not also penalize legitimate test/example-directory questions (the existing
   `query_has_test_intent` boost already shows this project treats that directory as sometimes-the-right-answer)
-  was not something this session could construct and evidence with confidence in the time available. This is a
+  was not something this investigation could construct and evidence with confidence in the time available. This is a
   genuine, disclosed, still-open gap — not fixed here, not claimed to be fixed here — most likely an embedding-
   model-limitation question (`BAAI/bge-small-en-v1.5` being small and imprefect) rather than a missing-signal one,
-  but that was not conclusively distinguished this session.
+  but that was not conclusively distinguished this investigation.
 - (–) The reranker re-evaluation this ADR's Context section raises as a plausible complementary fix was not
-  completed with real before/after numbers in this session (the live repository and harness were available, but
+  completed with real before/after numbers in this investigation (the live repository and harness were available, but
   session time ran out before running the A/B) — `RetrievalSettings.reranking_enabled` remains `False`, per
   ADR-018's original conclusion, not re-opened by this ADR. A genuine next-session follow-up, not a conclusion
   reached and discarded.
