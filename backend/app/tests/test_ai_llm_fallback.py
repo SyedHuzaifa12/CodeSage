@@ -11,7 +11,7 @@ from pydantic import SecretStr
 
 from app.ai.exceptions import LLMProviderError, LLMTimeoutError
 from app.ai.llm import provider as provider_module
-from app.ai.llm.provider import FallbackProvider, GoogleProvider, GroqProvider, LLMCompletion, complete_with_retry
+from app.ai.llm.provider import CloudflareProvider, FallbackProvider, GoogleProvider, GroqProvider, LLMCompletion, complete_with_retry
 from app.core.config import Settings
 
 KEY = "AIza-test-key-123"
@@ -19,6 +19,8 @@ KEY = "AIza-test-key-123"
 
 def llm_settings(**overrides):
     settings = Settings().llm
+    settings.cloudflare_workers_ai_account_id = None
+    settings.cloudflare_workers_ai_api_token = None
     settings.google_api_key = SecretStr(KEY)
     for name, value in overrides.items():
         setattr(settings, name, value)
@@ -101,6 +103,34 @@ class TestGoogleProvider:
             GoogleProvider(llm_settings(google_api_key=None))
 
 
+class TestCloudflareProvider:
+    async def test_uses_workers_ai_credentials_without_touching_embedding_credentials(self) -> None:
+        settings = llm_settings(
+            cloudflare_account_id="embedding-account",
+            cloudflare_api_token=SecretStr("embedding-token"),
+            cloudflare_workers_ai_account_id="workers-account",
+            cloudflare_workers_ai_api_token=SecretStr("workers-token"),
+            cloudflare_workers_ai_model="@cf/test/model",
+        )
+        provider = CloudflareProvider(settings)
+        seen = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen["url"] = str(request.url)
+            seen["auth"] = request.headers["authorization"]
+            return httpx.Response(200, json={"result": {"response": "ok"}})
+
+        provider._client = httpx.AsyncClient(
+            base_url=CloudflareProvider._BASE_URL,
+            transport=httpx.MockTransport(handler),
+            headers={"Authorization": "Bearer workers-token"},
+        )
+        result = await provider.complete("system", "user")
+        assert result.provider == "cloudflare"
+        assert "workers-account" in seen["url"] and "@cf/test/model" in seen["url"]
+        assert seen["auth"] == "Bearer workers-token"
+
+
 class _Stub:
     def __init__(self, name, *, text="ok", error=None, delay=0.0) -> None:
         self.provider_name = name
@@ -118,6 +148,27 @@ class _Stub:
 
 
 class TestFallbackProvider:
+    async def test_three_provider_order_and_short_circuit(self) -> None:
+        groq = _Stub("groq", error=httpx.HTTPStatusError("429", request=httpx.Request("POST", "https://x"), response=httpx.Response(429)))
+        gemini = _Stub("google", error=httpx.HTTPStatusError("429", request=httpx.Request("POST", "https://x"), response=httpx.Response(429)))
+        cloudflare = _Stub("cloudflare", text="from cloudflare")
+        result = await FallbackProvider(groq, gemini, 1, cloudflare).complete("s", "u")
+        assert result.provider == "cloudflare"
+        assert (groq.calls, gemini.calls, cloudflare.calls) == (1, 1, 1)
+
+    async def test_success_does_not_call_later_providers(self) -> None:
+        groq, gemini, cloudflare = _Stub("groq", text="from groq"), _Stub("google"), _Stub("cloudflare")
+        result = await FallbackProvider(groq, gemini, 1, cloudflare).complete("s", "u")
+        assert result.provider == "groq"
+        assert (gemini.calls, cloudflare.calls) == (0, 0)
+
+    async def test_normal_bad_request_does_not_fallback(self) -> None:
+        bad = httpx.HTTPStatusError("bad request", request=httpx.Request("POST", "https://x"), response=httpx.Response(400))
+        groq, gemini = _Stub("groq", error=bad), _Stub("google")
+        with pytest.raises(httpx.HTTPStatusError):
+            await FallbackProvider(groq, gemini, 1).complete("s", "u")
+        assert gemini.calls == 0
+
     async def test_uses_only_the_primary_while_it_works(self) -> None:
         primary, fallback = _Stub("groq", text="from groq"), _Stub("google")
         result = await FallbackProvider(primary, fallback, 5).complete("s", "u")
@@ -144,7 +195,7 @@ class TestFallbackProvider:
     async def test_fails_only_when_both_fail(self) -> None:
         settings = llm_settings(llm_max_retries=1, llm_retry_backoff_seconds=0.0)
         primary, fallback = _Stub("groq", error=RuntimeError("down")), _Stub("google", error=RuntimeError("also down"))
-        with pytest.raises(LLMProviderError, match="also down"):
+        with pytest.raises(LLMProviderError, match="All configured LLM providers failed"):
             await complete_with_retry(FallbackProvider(primary, fallback, 5), "s", "u", settings)
         assert (primary.calls, fallback.calls) == (2, 2)
 
