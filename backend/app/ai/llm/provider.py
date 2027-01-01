@@ -189,17 +189,18 @@ class GoogleProvider:
         Raises:
             ValueError: If no API key is configured.
         """
-        if not settings.google_api_key:
-            raise ValueError("GOOGLE_API_KEY is not configured: set it to enable the Gemini fallback.")
+        self._api_key = settings.gemini_api_key or settings.google_api_key
+        if not self._api_key or not self._api_key.get_secret_value().strip():
+            raise ValueError("GEMINI_API_KEY/GOOGLE_API_KEY is not configured.")
 
-        self.model = settings.google_model
+        self.model = settings.gemini_model if settings.gemini_api_key else settings.google_model
         self._temperature = settings.llm_temperature
         self._max_output_tokens = settings.llm_max_output_tokens
         self._thinking_budget = settings.google_thinking_budget
         self._client = httpx.AsyncClient(
             base_url=self._BASE_URL,
             timeout=settings.llm_timeout_seconds,
-            headers={"x-goog-api-key": settings.google_api_key.get_secret_value()},
+            headers={"x-goog-api-key": self._api_key.get_secret_value()},
         )
 
     async def complete(self, system_prompt: str, user_prompt: str) -> LLMCompletion:
@@ -246,6 +247,44 @@ class GoogleProvider:
         )
 
 
+GeminiProvider = GoogleProvider
+
+
+class CloudflareProvider:
+    """Cloudflare Workers AI chat provider, used as the last fallback."""
+
+    provider_name = "cloudflare"
+    _BASE_URL = "https://api.cloudflare.com/client/v4"
+
+    def __init__(self, settings: LLMSettings) -> None:
+        if not settings.cloudflare_workers_ai_account_id or not settings.cloudflare_workers_ai_api_token or not settings.cloudflare_workers_ai_api_token.get_secret_value().strip():
+            raise ValueError("Cloudflare Workers AI credentials are not configured.")
+        self.model = settings.cloudflare_workers_ai_model
+        self._account_id = settings.cloudflare_workers_ai_account_id
+        self._temperature = settings.llm_temperature
+        self._max_output_tokens = settings.llm_max_output_tokens
+        self._client = httpx.AsyncClient(
+            base_url=self._BASE_URL,
+            timeout=settings.llm_timeout_seconds,
+            headers={"Authorization": f"Bearer {settings.cloudflare_workers_ai_api_token.get_secret_value()}"},
+        )
+
+    async def complete(self, system_prompt: str, user_prompt: str) -> LLMCompletion:
+        response = await self._client.post(
+            f"/accounts/{self._account_id}/ai/run/{self.model}",
+            json={"messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+                  "temperature": self._temperature, "max_tokens": self._max_output_tokens},
+        )
+        response.raise_for_status()
+        payload = response.json().get("result") or {}
+        text = payload.get("response") or payload.get("text") or payload.get("content") or ""
+        if isinstance(text, list):
+            text = "".join(str(part.get("text", part)) if isinstance(part, dict) else str(part) for part in text)
+        if not str(text).strip():
+            raise ValueError("Cloudflare returned no text.")
+        return LLMCompletion(text=str(text), provider=self.provider_name, model=self.model)
+
+
 class FallbackProvider:
     """Tries the primary provider once, and the fallback only if that fails.
 
@@ -256,7 +295,7 @@ class FallbackProvider:
     #: ``complete_with_retry`` gives each call this many times the normal timeout (primary, then fallback).
     timeout_multiplier = 2
 
-    def __init__(self, primary: LLMProvider, fallback: LLMProvider, primary_timeout_seconds: float) -> None:
+    def __init__(self, primary: LLMProvider, fallback: LLMProvider, primary_timeout_seconds: float, *additional: LLMProvider) -> None:
         """Pair two providers.
 
         Args:
@@ -267,6 +306,7 @@ class FallbackProvider:
         self.provider_name = primary.provider_name
         self.model = primary.model
         self._primary = primary
+        self._providers = (primary, fallback, *additional)
         self._fallback = fallback
         self._primary_timeout = primary_timeout_seconds
 
@@ -280,14 +320,22 @@ class FallbackProvider:
         Returns:
             The completion; ``provider``/``model`` on it name whichever provider actually answered.
         """
-        try:
-            return await asyncio.wait_for(self._primary.complete(system_prompt, user_prompt), timeout=self._primary_timeout)
-        except Exception as exc:  # noqa: BLE001 -- any primary failure (rate limit, outage, timeout) hands over
-            logger.warning(
-                "LLM provider '%s' failed (%s); falling back to '%s'.",
-                self._primary.provider_name, exc or type(exc).__name__, self._fallback.provider_name,
-            )
-        return await self._fallback.complete(system_prompt, user_prompt)
+        last: Exception | None = None
+        for index, provider in enumerate(self._providers):
+            started = time.perf_counter()
+            try:
+                result = await asyncio.wait_for(provider.complete(system_prompt, user_prompt), timeout=self._primary_timeout)
+                logger.info("LLM provider '%s' succeeded (%dms)", provider.provider_name, int((time.perf_counter() - started) * 1000))
+                return result
+            except Exception as exc:  # noqa: BLE001 -- classify only known HTTP input errors; all outages fail over
+                last = exc
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                if status is not None and 400 <= status < 500 and status not in (401, 403, 408, 429):
+                    raise
+                category = "timeout" if isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException)) else (f"http_{status}" if status else "unavailable")
+                next_name = self._providers[index + 1].provider_name if index + 1 < len(self._providers) else "none"
+                logger.warning("LLM provider '%s' failed category=%s latency_ms=%d; falling back to '%s'", provider.provider_name, category, int((time.perf_counter() - started) * 1000), next_name)
+        raise last or RuntimeError("No LLM provider is configured")
 
 
 @lru_cache
@@ -309,9 +357,15 @@ def get_llm_provider() -> LLMProvider:
         primary = OllamaProvider(settings)
     else:
         raise ValueError(f"Unknown LLM provider: {settings.llm_provider!r}")
-    if settings.google_api_key:
-        logger.info("LLM fallback enabled: '%s' -> 'google' (%s).", primary.provider_name, settings.google_model)
-        return FallbackProvider(primary, GoogleProvider(settings), settings.llm_timeout_seconds)
+    fallbacks: list[LLMProvider] = []
+    gemini_key = settings.gemini_api_key or settings.google_api_key
+    if gemini_key and gemini_key.get_secret_value().strip():
+        fallbacks.append(GeminiProvider(settings))
+    if settings.cloudflare_workers_ai_account_id and settings.cloudflare_workers_ai_api_token and settings.cloudflare_workers_ai_api_token.get_secret_value().strip():
+        fallbacks.append(CloudflareProvider(settings))
+    if fallbacks:
+        logger.info("LLM fallback chain enabled: %s", " -> ".join([primary.provider_name] + [p.provider_name for p in fallbacks]))
+        return FallbackProvider(primary, fallbacks[0], settings.llm_timeout_seconds, *fallbacks[1:])
     return primary
 
 
@@ -354,4 +408,4 @@ async def complete_with_retry(provider: LLMProvider, system_prompt: str, user_pr
 
     if isinstance(last_exception, asyncio.TimeoutError):
         raise LLMTimeoutError(f"LLM provider '{provider.provider_name}' timed out after {settings.llm_max_retries + 1} attempts.")
-    raise LLMProviderError(f"LLM provider '{provider.provider_name}' failed after {settings.llm_max_retries + 1} attempts: {last_exception}")
+    raise LLMProviderError("All configured LLM providers failed. Please try again shortly.")

@@ -308,6 +308,10 @@ class LLMSettings(BaseSettings):
     # key is what turns the fallback on; there is no separate switch.
     google_api_key: Optional[SecretStr] = None
     google_model: str = "gemini-2.5-flash"
+    # Preferred Render names for the Gemini fallback. The google_* fields remain
+    # as backwards-compatible aliases for existing local deployments/tests.
+    gemini_api_key: Optional[SecretStr] = None
+    gemini_model: str = "gemini-2.5-flash"
     google_thinking_budget: Optional[int] = 0  # None = do not send; 0 turns off Gemini 2.5 thinking so answers are not starved
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "llama3.1"
@@ -334,6 +338,11 @@ class LLMSettings(BaseSettings):
     # so a 512MB free host never has to load the ONNX model itself.
     cloudflare_account_id: Optional[str] = None
     cloudflare_api_token: Optional[SecretStr] = None
+    # Separate credentials for the LLM fallback; the cloudflare_* fields above
+    # remain reserved for the embedding integration.
+    cloudflare_workers_ai_account_id: Optional[str] = None
+    cloudflare_workers_ai_api_token: Optional[SecretStr] = None
+    cloudflare_workers_ai_model: str = "@cf/meta/llama-3.2-3b-instruct"
     cloudflare_embedding_model: str = "@cf/baai/bge-small-en-v1.5"
     # Cloudflare defaults to mean pooling, but BGE models are trained for
     # CLS pooling (what the local ONNX model uses). Measured: "cls" gives
@@ -375,7 +384,11 @@ class LLMSettings(BaseSettings):
             )
         return f"{self.embedding_provider}:{self.embedding_model}:{self.embedding_dimension}"
 
-    @field_validator("cloudflare_account_id", "cloudflare_api_token", mode="before")
+    @field_validator(
+        "cloudflare_account_id", "cloudflare_api_token",
+        "cloudflare_workers_ai_account_id", "cloudflare_workers_ai_api_token",
+        mode="before",
+    )
     @classmethod
     def _blank_means_unset(cls, value):
         """Treat ``KEY=`` as "not configured" and trim stray whitespace (``KEY= value`` would corrupt the API URL)."""
